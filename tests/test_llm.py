@@ -118,3 +118,36 @@ async def test_first_token_deadline_surfaces_an_error(gateway):
     assert errors[0].fatal is False
     # The turn still closes, so the assistant aggregator is not left open.
     assert any(isinstance(f, LLMFullResponseEndFrame) for f in received_down)
+
+
+def test_default_base_url_refuses_to_construct():
+    """The Speko gateway does not serve /v1/chat/completions, so say so at
+    construction rather than on the first inference.
+
+    This service speaks the OpenAI chat-completions wire format. The gateway's
+    LLM route is POST /v1/complete; every `chat/completions` string in the
+    platform is Speko calling out to a vendor, not a surface it exposes. A
+    public class that builds cleanly and then 404s on the first turn reads as a
+    defect, so the constructor refuses the one endpoint it cannot serve.
+
+    Guarding the DEFAULT specifically: every other base_url is a caller
+    pointing at their own OpenAI-compatible endpoint, which is supported and is
+    what every other test in this file does.
+    """
+    with pytest.raises(NotImplementedError) as excinfo:
+        SpekoLLMService(api_key="sk_live_test")
+
+    message = str(excinfo.value)
+    # The error has to name the missing surface and the working alternative, or
+    # it just tells the caller "no".
+    assert "/v1/chat/completions" in message
+    assert "/v1/complete" in message
+    assert "base_url" in message
+
+
+def test_explicit_base_url_still_constructs():
+    """The guard must not break the supported path: a caller's own
+    OpenAI-compatible endpoint.
+    """
+    llm = SpekoLLMService(api_key="sk_live_test", base_url="http://127.0.0.1:9/v1-compatible")
+    assert llm is not None

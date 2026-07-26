@@ -145,6 +145,33 @@ class SpekoLLMService(LLMService[OpenAILLMAdapter]):
         self._api_key = api_key
         self._policy = coerce_policy(policy)
         self._base_url = base_url.rstrip("/")
+
+        # EXPERIMENTAL, AND IT REFUSES THE ONE ENDPOINT IT CANNOT SERVE.
+        #
+        # This service speaks the OpenAI chat-completions wire format. The Speko
+        # gateway does not expose that surface: its LLM route is POST
+        # /v1/complete (server-sent events), and every `chat/completions` string
+        # in the platform is Speko calling OUT to a vendor. So constructing this
+        # against the default base URL builds an object that looks operational
+        # and cannot complete a single request.
+        #
+        # Failing here, loudly, beats failing on the first inference with a 404
+        # a caller has to reverse engineer. A module comment is not enough: a
+        # public class that appears to work is read as a defect no matter what
+        # the docstring says.
+        #
+        # Pointing base_url at any other OpenAI-compatible endpoint is
+        # supported and is what the tests do.
+        if self._base_url == DEFAULT_BASE_URL.rstrip("/"):
+            raise NotImplementedError(
+                "SpekoLLMService cannot run against the Speko gateway: "
+                f"{DEFAULT_BASE_URL} does not serve POST /v1/chat/completions. "
+                "The gateway's LLM route is POST /v1/complete, which this service "
+                "does not speak yet, so this class is experimental and unsupported "
+                "in this release. Use SpekoSTTService and SpekoTTSService with the "
+                "LLM of your choice, or pass base_url= pointing at an "
+                "OpenAI-compatible endpoint you control."
+            )
         if first_token_timeout_s is not None and first_token_timeout_s <= 0:
             raise ValueError("first_token_timeout_s must be positive, or None to disable it.")
         self._first_token_timeout_s = first_token_timeout_s

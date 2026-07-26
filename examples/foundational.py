@@ -4,15 +4,25 @@
 # SPDX-License-Identifier: BSD-2-Clause
 #
 
-"""A voice agent whose speech-to-text, LLM and text-to-speech all route through Speko.
+"""A voice agent whose speech-to-text and text-to-speech route through Speko.
 
-This is Pipecat's own `examples/getting-started/06-voice-agent.py` with three
-imports and three constructors changed. The `Pipeline([...])` list is
+This is Pipecat's own `examples/getting-started/06-voice-agent.py` with two
+imports and two constructors changed. The `Pipeline([...])` list is
 byte-identical to the upstream one.
+
+The LLM is stock `OpenAILLMService`, deliberately. Speko routes the SPEECH
+stages: one key instead of one per vendor, model selection per language, and
+failover before the first audio byte. Bring whatever LLM you already run.
+
+(`SpekoLLMService` exists in this package but is experimental and unsupported:
+it speaks the OpenAI chat-completions format, which the Speko gateway does not
+serve. Constructing it against the default base URL raises. It is not used
+here, so this example runs end to end.)
 
 Run it::
 
     export SPEKO_API_KEY=...
+    export OPENAI_API_KEY=...
     python examples/foundational.py --transport webrtc
 
 Tested with Pipecat 1.6.0.
@@ -37,7 +47,8 @@ from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.transports.daily.transport import DailyParams
 from pipecat.workers.runner import WorkerRunner
 
-from pipecat_speko import SpekoLLMService, SpekoPolicy, SpekoSTTService, SpekoTTSService
+from pipecat.services.openai.llm import OpenAILLMService
+from pipecat_speko import SpekoPolicy, SpekoSTTService, SpekoTTSService
 
 load_dotenv(override=True)
 
@@ -76,13 +87,13 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         first_byte_timeout_s=1.5,
     )
 
-    llm = SpekoLLMService(
-        api_key=api_key,
-        policy=policy,
-        settings=SpekoLLMService.Settings(model="auto", system_instruction=SYSTEM),
-    )
+    # Stock Pipecat. Speko routes speech in and speech out; the reasoning leg
+    # is whatever you already use.
+    llm = OpenAILLMService(api_key=os.environ["OPENAI_API_KEY"], model="gpt-4o-mini")
 
-    context = LLMContext()
+    # The system prompt moved here from the LLM constructor: stock
+    # OpenAILLMService takes it on the context, not as a setting.
+    context = LLMContext([{"role": "system", "content": SYSTEM}])
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),

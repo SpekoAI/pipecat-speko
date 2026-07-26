@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "pipecat-speko"
 dynamic = ["version"]
-description = "Speko router services for Pipecat. One speech-to-text, LLM and text-to-speech interface across every voice provider, with a first-byte deadline so a silent upstream fails over instead of hanging the pipeline."
+description = "Speko speech-to-text and text-to-speech services for Pipecat. One interface across every voice provider, with per-language routing, failover, and a first-byte deadline so a silent upstream fails over instead of hanging the pipeline."
 readme = "README.md"
 license = { text = "BSD-2-Clause" }
 # 3.11 is the floor because pipecat-ai 1.6.0 requires it. This said >=3.10

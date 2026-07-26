@@ -1,8 +1,9 @@
 # pipecat-speko
 
-Speko services for [Pipecat](https://github.com/pipecat-ai/pipecat). Route
-speech-to-text, the LLM and text-to-speech through one API, with per-language
-provider ranking and failover, and keep the rest of your pipeline unchanged.
+Speko speech-to-text and text-to-speech services for
+[Pipecat](https://github.com/pipecat-ai/pipecat). Route both speech stages
+through one API, with per-language provider ranking and failover, and keep the
+rest of your pipeline unchanged. Bring your own LLM.
 
 Tested with Pipecat 1.6.0. Requires `pipecat-ai>=1.6.0,<2`.
 
@@ -17,16 +18,14 @@ pip install pipecat-speko
 
 ## Use
 
-Three imports and three constructors change. The `Pipeline([...])` list does
-not.
+Two imports and two constructors change. The `Pipeline([...])` list does not.
 
 ```python
-from pipecat_speko import SpekoLLMService, SpekoPolicy, SpekoSTTService, SpekoTTSService
+from pipecat_speko import SpekoPolicy, SpekoSTTService, SpekoTTSService
 
 policy = SpekoPolicy(language="es-MX", optimize_for="latency")
 
 stt = SpekoSTTService(api_key=os.environ["SPEKO_API_KEY"], policy=policy)
-llm = SpekoLLMService(api_key=os.environ["SPEKO_API_KEY"], policy=policy)
 tts = SpekoTTSService(
     api_key=os.environ["SPEKO_API_KEY"],
     policy=policy,
@@ -47,7 +46,7 @@ pipeline = Pipeline([
 | --- | --- | --- | --- |
 | `SpekoSTTService` | `WebsocketSTTService` | `async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame \| None, None]` | Yields `None`; pushes `InterimTranscriptionFrame` then `TranscriptionFrame` from the receive loop |
 | `SpekoTTSService` | `TTSService` | `async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame \| None, None]` | `TTSAudioRawFrame` per chunk, bracketed by `TTSStartedFrame` and `TTSStoppedFrame` from the base class |
-| `SpekoLLMService` | `LLMService` | `async def _process_context(self, context: LLMContext)` | `LLMFullResponseStartFrame`, then `LLMTextFrame` per token, then `LLMFullResponseEndFrame` |
+| `SpekoLLMService` (experimental, see below) | `LLMService` | `async def _process_context(self, context: LLMContext)` | `LLMFullResponseStartFrame`, then `LLMTextFrame` per token, then `LLMFullResponseEndFrame` |
 
 Speech-to-text runs over the gateway's streaming websocket
 (`/v1/transcribe/stream`), so transcripts arrive asynchronously and `run_stt`
@@ -58,11 +57,20 @@ serves: chunked raw PCM, signed 16-bit, mono, with the chosen provider on the
 response headers. `SpekoHttpTTSService` is an alias, for the Pipecat naming
 convention. There is no websocket text-to-speech endpoint to wrap.
 
-`SpekoLLMService` speaks the OpenAI chat-completions streaming format against a
-configurable `base_url`. **The OpenAI-compatible chat surface is not live on
-`api.speko.dev` yet** - `/v1/transcribe`, `/v1/transcribe/stream`,
-`/v1/synthesize`, `/v1/voices` and `/v1/routing/preview` are. Until it ships,
-point `base_url` at any OpenAI-compatible endpoint; nothing else changes.
+### SpekoLLMService is experimental and unsupported
+
+`SpekoLLMService` ships in the package but is **not part of the supported
+surface in this release**, and constructing it against the default base URL
+raises `NotImplementedError` rather than failing on the first inference.
+
+It speaks the OpenAI chat-completions streaming format. `api.speko.dev` does
+not serve that surface: the gateway's LLM route is `POST /v1/complete`, and the
+live endpoints are `/v1/transcribe`, `/v1/transcribe/stream`, `/v1/synthesize`,
+`/v1/voices` and `/v1/routing/preview`. Pointing `base_url` at an
+OpenAI-compatible endpoint you control is supported and is what the tests do.
+
+Use Speko for the speech stages and whatever LLM you already run. The example
+does exactly that.
 
 ## The `policy=` kwarg
 
