@@ -1,0 +1,146 @@
+name: Publish to PyPI
+
+# One package, one tag shape. Adapted from the multi-package workflow in the
+# private router repo, which had to switch on a package prefix; here the repo
+# IS the package, so a bare `v*` tag is unambiguous.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+# A PyPI upload is not idempotent: a version can never be re-uploaded, even
+# after a delete. Never let two runs race for the same filename.
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+
+    # Must match the environment on the PyPI trusted publisher EXACTLY. A
+    # pending publisher configured with an environment rejects a workflow that
+    # omits it, and one configured without an environment rejects a workflow
+    # that sends one.
+    #
+    # NOTE: the publisher for this repo is a DIFFERENT registration from the
+    # one configured for SpekoAI/router. A trusted publisher is bound to
+    # owner + repo + workflow filename + environment, so moving the package
+    # here means the router registration does not cover it.
+    environment:
+      name: pypi
+      url: https://pypi.org/p/pipecat-speko
+
+    permissions:
+      contents: read
+      # Trusted publishing: the OIDC token is the credential. No PyPI token
+      # or .pypirc exists anywhere in this repo.
+      id-token: write
+      # PEP 740 attestations are signed against this.
+      attestations: write
+
+    steps:
+      # Actions in a job that holds id-token are pinned to immutable commit
+      # SHAs. A mutable major tag can be repointed at new code by anyone who
+      # can push to the action's repo, and that code would run inside the job
+      # that can publish to PyPI.
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history so the release commit can be checked against main.
+          fetch-depth: 0
+          # This repo is public, so the ancestor check below fetches over
+          # unauthenticated https and needs no persisted token. In the private
+          # router repo the same flag had to stay ON or `git fetch origin main`
+          # failed - worth knowing if this workflow is ever copied back.
+          persist-credentials: false
+
+      # A tag can be pushed at any commit, including one that never opened a
+      # PR. The pypi environment carries no protection rules, so this is the
+      # only thing standing between an arbitrary commit and a permanent
+      # version on PyPI.
+      - name: Refuse a tag that is not on main
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "Tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is not an ancestor of origin/main." >&2
+            echo "Merge the release commit to main and re-tag." >&2
+            exit 1
+          fi
+          echo "$GITHUB_SHA is on origin/main."
+
+      - name: Verify the tag matches the package version
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected_version="${GITHUB_REF_NAME#v}"
+          version_file="src/pipecat_speko/version.py"
+          actual_version="$(sed -nE 's/^__version__ = "([^"]+)"$/\1/p' "$version_file")"
+          if [[ -z "$actual_version" || "$actual_version" != "$expected_version" ]]; then
+            echo "Tag version $expected_version does not match $version_file ($actual_version)." >&2
+            exit 1
+          fi
+          echo "version=$actual_version" >> "$GITHUB_OUTPUT"
+          echo "Releasing pipecat-speko $actual_version."
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: '3.12'
+
+      # The suite runs against the real pipecat-ai release, so a package that
+      # cannot work with the framework it names never reaches PyPI. The private
+      # repo's workflow skipped this; a public package carrying a Community
+      # listing should not.
+      - name: Run the test suite
+        run: uv run --extra dev pytest -q
+
+      # Bare `uv build` emits both an sdist and a wheel, and builds the wheel
+      # FROM the sdist, so an sdist missing a source file fails here rather
+      # than on a user's machine. Passing --sdist --wheel explicitly would
+      # build the two independently and lose that check.
+      - name: Build sdist and wheel
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          uv build
+
+      # PyPI rejects bad metadata at upload time, after the version number is
+      # already burned. Fail here instead.
+      - name: Check distribution metadata
+        run: uvx twine check --strict dist/*
+
+      # Guard against a stale artifact from a partially cleaned workspace:
+      # every file in dist must carry the tagged version.
+      - name: Verify artifact filenames match the tag
+        run: |
+          set -euo pipefail
+          version="${{ steps.package.outputs.version }}"
+          # Dotfiles are excluded to match what actually gets uploaded: both
+          # twine and this workflow expand `dist/*`, and a shell glob skips
+          # dotfiles. `uv build` drops a `dist/.gitignore`, so a plain -type f
+          # listing would never match and would block every release.
+          actual="$(find dist -maxdepth 1 -type f -not -name '.*' -printf '%f\n' | sort | tr '\n' ' ')"
+          expected="$(printf '%s\n%s\n' \
+            "pipecat_speko-${version}.tar.gz" \
+            "pipecat_speko-${version}-py3-none-any.whl" | sort | tr '\n' ' ')"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "dist/ holds [$actual], expected [$expected]." >&2
+            exit 1
+          fi
+          echo "dist/ matches the tag: $actual"
+
+      # The official PyPA action, rather than `uv publish`, because uv has no
+      # support for PEP 740 attestations (`uv publish --help` lists no
+      # attestation flag). This action generates and uploads them by default,
+      # so a release carries verifiable provenance.
+      - name: Publish to PyPI with Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@ba38be9e461d3875417946c167d0b5f3d385a247 # release/v1 (v1.14.1)
+        with:
+          attestations: true
+          print-hash: true

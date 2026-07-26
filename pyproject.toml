@@ -1,0 +1,65 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pipecat-speko"
+dynamic = ["version"]
+description = "Speko router services for Pipecat. One speech-to-text, LLM and text-to-speech interface across every voice provider, with a first-byte deadline so a silent upstream fails over instead of hanging the pipeline."
+readme = "README.md"
+license = { text = "BSD-2-Clause" }
+# 3.11 is the floor because pipecat-ai 1.6.0 requires it. This said >=3.10
+# while depending on pipecat-ai>=1.6.0, which is unsatisfiable on 3.10 - the
+# package advertised a Python it could never install on. Caught by uv
+# resolving every declared version, not just the interpreter in use.
+requires-python = ">=3.11,<3.14"
+authors = [{ name = "Speko", email = "support@speko.ai" }]
+keywords = ["voice", "ai", "realtime", "audio", "pipecat", "speko", "tts", "stt", "llm"]
+classifiers = [
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: BSD License",
+  "Topic :: Multimedia :: Sound/Audio",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3 :: Only",
+]
+
+# Pinned at 1.6.0 because this package implements the 1.x service contracts:
+# `run_tts(text, context_id)`, `LLMContext`-based `_process_context`, the
+# `settings=` dataclasses and `WebsocketSTTService`. None of those exist on
+# the 0.0.x line, so a lower floor would install and then fail at import or
+# on the first turn.
+dependencies = [
+  "pipecat-ai>=1.6.0,<2",
+  "aiohttp>=3.9",
+  "loguru>=0.7",
+  "websockets>=12.0,<17",
+]
+
+# Every URL here is public and resolves. `Source` was absent while this plugin
+# lived in the private router repo; it is required now, because Pipecat's
+# Community integration badge links to the source repository.
+[project.urls]
+Source = "https://github.com/SpekoAI/pipecat-speko"
+Documentation = "https://speko.dev/docs/pipecat"
+Website = "https://speko.dev"
+Changelog = "https://github.com/SpekoAI/pipecat-speko/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.24"]
+
+[tool.hatch.version]
+path = "src/pipecat_speko/version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pipecat_speko"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests", "/examples", "/README.md", "/CHANGELOG.md", "/LICENSE"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
