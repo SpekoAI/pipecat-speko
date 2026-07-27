@@ -51,6 +51,18 @@ Changelog = "https://github.com/SpekoAI/pipecat-speko/blob/main/CHANGELOG.md"
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-asyncio>=0.24"]
 
+# What `examples/foundational.py` needs on top of the library, and nothing the
+# library itself needs. 0.1.0 shipped that file importing python-dotenv,
+# fastapi, daily-python and Pipecat's runner while declaring none of them, so
+# `pip install pipecat-speko` followed by the documented command died on the
+# first import.
+#
+# `runner` is where python-dotenv, fastapi and uvicorn come from. `daily` is
+# deliberately absent: the example imports it lazily, inside the daily
+# transport factory, so the documented `--transport webrtc` run does not pull
+# a package it never calls. Add `pipecat-ai[daily]` if you want that transport.
+examples = ["pipecat-ai[openai,runner,silero,webrtc]>=1.6.0,<2"]
+
 [tool.hatch.version]
 path = "src/pipecat_speko/version.py"
 

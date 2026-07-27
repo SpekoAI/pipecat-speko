@@ -96,6 +96,36 @@ async def test_sends_policy_and_settings_on_the_wire(gateway):
     assert body["model"] == "mock-2"
 
 
+@pytest.mark.parametrize("speed", [True, False])
+async def test_a_bool_speed_is_not_a_speaking_rate(gateway, speed):
+    """`bool` subclasses `int`, so an unguarded check ships `speed=True` as 1.0.
+
+    Silently synthesizing at the wrong rate is worse than ignoring the field:
+    the caller gets audio and no reason to look. `llm.py` already guards its
+    numeric settings this way; this is the same rule on the same wire.
+    """
+    tts = SpekoTTSService(
+        api_key="sk-test",
+        base_url=gateway.base_url,
+        settings=SpekoTTSService.Settings(speed=speed),
+    )
+    await run_test(tts, frames_to_send=[TTSSpeakFrame("Hola.")], expected_down_frames=None)
+
+    assert "speed" not in gateway.record.synthesize_bodies[0]
+
+
+async def test_a_numeric_speed_does_reach_the_wire(gateway):
+    """The guard rejects bools without rejecting ints."""
+    tts = SpekoTTSService(
+        api_key="sk-test",
+        base_url=gateway.base_url,
+        settings=SpekoTTSService.Settings(speed=1),
+    )
+    await run_test(tts, frames_to_send=[TTSSpeakFrame("Hola.")], expected_down_frames=None)
+
+    assert gateway.record.synthesize_bodies[0]["speed"] == 1.0
+
+
 async def test_records_the_route_that_served_the_request(gateway):
     """`X-Speko-*` response headers are parsed into the route attribution."""
     tts = build_tts(gateway)

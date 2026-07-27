@@ -38,7 +38,19 @@ pipeline = Pipeline([
 ])
 ```
 
-`examples/foundational.py` is a single runnable file.
+`examples/foundational.py` is a complete voice agent in one file. It needs a
+VAD, a WebRTC transport, an LLM and Pipecat's dev runner, none of which the
+library itself depends on, so they live in an extra:
+
+```
+pip install "pipecat-speko[examples]"
+export SPEKO_API_KEY=...
+export OPENAI_API_KEY=...
+python examples/foundational.py --transport webrtc
+```
+
+`--transport daily` additionally needs `pip install "pipecat-ai[daily]"`; the
+example imports it only on that path.
 
 ## What each service is
 
@@ -91,6 +103,11 @@ Each service narrows the allowlist to its own stage, so a `tts=[...]` pin on a
 shared policy does not travel on a transcription request. A plain dict works
 too - `policy={"language": "es-MX", "optimizeFor": "latency"}` - so a policy can
 come straight out of config.
+
+The allowlist is the only pin transcription has. `SpekoTTSService.Settings`
+takes a `model=`, but the gateway's transcribe stream carries no model field,
+so `SpekoSTTService.Settings(model=...)` is ignored and logs a warning. Use
+`SpekoPolicy(stt=[...])`.
 
 Language tags and objectives are validated where you build the policy, not on
 the wire. A typo becomes a `ValueError` at process start instead of a 400 on
@@ -150,6 +167,25 @@ connection while it drains.
 `run_tts` never swallows `CancelledError` - the base class needs the
 cancellation to unwind the turn - and the response is closed in a `finally`, so
 a cancelled or failed synthesis cannot leak a socket.
+
+## Shutdown, and the last thing the user said
+
+The gateway finalizes a transcription stream in reply to `{"type": "end"}`, not
+before it. Measured against `api.speko.dev`: the final transcript lands 209ms
+after the end frame (median of 14 sessions; 206-295ms across three providers).
+Sending `end` and closing the socket in the same breath therefore drops the
+last turn of every clean shutdown - which is what 0.1.0 did.
+
+`SpekoSTTService.stop()` waits for the gateway to finish the stream, bounded by
+`final_transcript_timeout_s` (default 2.0 seconds). It is a ceiling, not a
+cost: the wait ends the instant the gateway acknowledges, so the usual price is
+about 210ms and only a gateway that never answers pays the full bound. The
+bound is 2.0 rather than 0.3 because finalization latency belongs to the
+upstream provider and Speko routes across providers - the same audio finalized
+in 26ms on one and 295ms on another.
+
+`final_transcript_timeout_s=None` skips the wait. `cancel()` never waits: a
+cancellation is owed nothing, so the socket closes on the spot.
 
 ## Metrics
 
