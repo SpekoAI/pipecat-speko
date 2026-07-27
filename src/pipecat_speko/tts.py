@@ -81,7 +81,7 @@ class SpekoTTSSettings(TTSSettings):
         voice: Voice id. `None` lets the router pick the provider default for
             the policy language.
         language: Synthesis language. Defaults to the policy language.
-        speed: Speaking rate, 0.5 to 2.0.
+        speed: Speaking rate, 0.5 to 2.0. A bool is not a rate and is ignored.
         instructions: Free-text speaking-style directive. Applied only when the
             resolved model accepts instructions; a no-op otherwise.
         spoken_form: Deterministic spoken-form normalisation (markdown and URL
@@ -268,7 +268,10 @@ class SpekoTTSService(TTSService):
             payload["voice"] = settings.voice
         if settings.model:
             payload["model"] = settings.model
-        if isinstance(settings.speed, (int, float)):
+        # `bool` subclasses `int`, so an unguarded isinstance turns `speed=True`
+        # into a silent 1.0 and `speed=False` into a 0.0 the gateway rejects.
+        # `llm.py` already guards its numeric fields this way.
+        if isinstance(settings.speed, (int, float)) and not isinstance(settings.speed, bool):
             payload["speed"] = float(settings.speed)
         if isinstance(settings.instructions, str) and settings.instructions:
             payload["instructions"] = settings.instructions

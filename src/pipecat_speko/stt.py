@@ -20,6 +20,7 @@ first-party streaming services use.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass, field
@@ -28,7 +29,6 @@ from typing import Any, ClassVar
 import websockets
 from loguru import logger
 from pipecat.frames.frames import (
-    CancelFrame,
     EndFrame,
     ErrorFrame,
     Frame,
@@ -48,7 +48,33 @@ from websockets.protocol import State
 from .common import DEFAULT_BASE_URL, USER_AGENT, to_websocket_url, wav_header
 from .policy import SpekoPolicy, coerce_policy
 
-__all__ = ["SpekoSTTService", "SpekoSTTSettings"]
+__all__ = [
+    "DEFAULT_FINAL_TRANSCRIPT_TIMEOUT_S",
+    "SpekoSTTService",
+    "SpekoSTTSettings",
+]
+
+# How long a graceful stop waits for the gateway to finish the stream after
+# `{"type": "end"}`.
+#
+# Measured against api.speko.dev: the gateway answers `end` with the final
+# transcript and then its own `end`, both ~209ms later (median of 14 sessions;
+# 206-295ms). Sending `end` and closing the socket in the same breath therefore
+# drops the last thing the user said, every time.
+#
+# 2.0s, not 0.3s, because the number being bounded is not the one that was
+# measured. Finalization latency belongs to the upstream provider, and Speko
+# routes across providers: the same audio finalized in 26ms on cartesia/ink-2,
+# 215ms on elevenlabs/scribe_v2_realtime and 209-295ms on smallest/pulse, and
+# the ranking moves whenever the benchmark snapshot does. The bound has to
+# cover a provider nobody has measured yet.
+#
+# It is a ceiling, not a cost: the wait ends the instant the gateway's `end`
+# frame arrives, so the common case pays ~210ms and only a gateway that never
+# answers pays the full 2.0s. The ceiling is where it is because the wait sits
+# on the shutdown path, and past a couple of seconds a teardown stops reading
+# as "closing" and starts reading as "hung".
+DEFAULT_FINAL_TRANSCRIPT_TIMEOUT_S = 2.0
 
 
 @dataclass
@@ -56,7 +82,15 @@ class SpekoSTTSettings(STTSettings):
     """Runtime-updatable settings for :class:`SpekoSTTService`.
 
     Parameters:
-        model: Upstream model id to pin. `None` lets the router rank.
+        model: Ignored. The gateway's `/v1/transcribe/stream` config frame has
+            no model field, so there is nothing to send it in - verified
+            against api.speko.dev, where `model`, `modelId`,
+            `sttOptions.model` and `constraints.allowedModels` all leave the
+            selection untouched and raise no error. Pin transcription with the
+            policy's per-stage provider allowlist instead, which the gateway
+            does honour: `SpekoPolicy(stt=["elevenlabs"])`. Setting it logs a
+            warning rather than failing, so a shared settings object built for
+            text-to-speech (where `model` IS honoured) still works.
         language: Recognition language override. Defaults to the policy
             language. "auto" asks the provider to detect it.
         keywords: Vocabulary bias terms, mapped to each vendor's own knob.
@@ -93,6 +127,7 @@ class SpekoSTTService(WebsocketSTTService):
         interim_results: bool = True,
         confidence_threshold: float = 0.5,
         send_flush_on_speech_end: bool = True,
+        final_transcript_timeout_s: float | None = DEFAULT_FINAL_TRANSCRIPT_TIMEOUT_S,
         session_id: str | None = None,
         ttfs_p99_latency: float | None = None,
         sample_rate: int | None = None,
@@ -114,6 +149,11 @@ class SpekoSTTService(WebsocketSTTService):
                 says the user stopped, so a flush-capable upstream finalizes on
                 that decision instead of its own slower endpointing. Inert on
                 providers and deployments where the gateway does not enable it.
+            final_transcript_timeout_s: Seconds a graceful stop waits for the
+                gateway to finish the stream after `{"type": "end"}`, so the
+                last thing the user said is not lost to the teardown. Default
+                2.0; see `DEFAULT_FINAL_TRANSCRIPT_TIMEOUT_S`. `None` skips the
+                wait and closes immediately. Cancellation never waits.
             session_id: Optional `X-Session-Id` header value.
             ttfs_p99_latency: Measured P99 seconds from speech end to final
                 transcript, broadcast on `STTMetadataFrame` for the turn-stop
@@ -147,6 +187,11 @@ class SpekoSTTService(WebsocketSTTService):
         self._interim_results = interim_results
         self._confidence_threshold = confidence_threshold
         self._send_flush_on_speech_end = send_flush_on_speech_end
+        if final_transcript_timeout_s is not None and final_transcript_timeout_s <= 0:
+            raise ValueError(
+                "final_transcript_timeout_s must be positive, or None to skip the wait."
+            )
+        self._final_transcript_timeout_s = final_transcript_timeout_s
         self._session_id = session_id
 
         self._receive_task = None
@@ -154,6 +199,9 @@ class SpekoSTTService(WebsocketSTTService):
         self._wav_header_sent = False
         self._provider: str | None = None
         self._model: str | None = None
+        # Set when the receive loop is over, whatever ended it. `stop()` waits
+        # on this so a final transcript still in flight is not thrown away.
+        self._stream_finished = asyncio.Event()
 
     def can_generate_metrics(self) -> bool:
         """Whether this service reports TTFB and usage metrics.
@@ -183,13 +231,17 @@ class SpekoSTTService(WebsocketSTTService):
         await self._connect()
 
     async def stop(self, frame: EndFrame):
-        """Tell the gateway the audio is finished, then disconnect."""
-        await self._send_end()
-        await super().stop(frame)
+        """Finish the stream, collect the last transcript, then disconnect.
 
-    async def cancel(self, frame: CancelFrame):
-        """Drop the session without waiting for a final transcript."""
-        await super().cancel(frame)
+        A graceful end is the one teardown where something the user said is
+        still in flight. The gateway finalizes on `{"type": "end"}` and answers
+        ~210ms later, so sending `end` and closing the socket in the same breath
+        loses the last turn. `cancel()` deliberately does not wait: the base
+        class drops the session on the spot, which is what a cancellation is
+        for.
+        """
+        await self._finish_stream()
+        await super().stop(frame)
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Forward audio to the gateway.
@@ -228,9 +280,18 @@ class SpekoSTTService(WebsocketSTTService):
             self._receive_task = None
         await self._disconnect_websocket()
 
+    def _reset_session_state(self):
+        """Forget what is true of one connection only.
+
+        The config frame and the WAV header are sent once per socket, so a
+        reconnect has to send them again.
+        """
+        self._configured = False
+        self._wav_header_sent = False
+
     async def _connect_websocket(self):
         try:
-            if self._websocket and self._websocket.state is State.OPEN:
+            if self._open_socket() is not None:
                 return
 
             headers = {
@@ -242,8 +303,7 @@ class SpekoSTTService(WebsocketSTTService):
 
             logger.debug(f"{self}: connecting to {self._ws_url}")
             self._websocket = await websocket_connect(self._ws_url, additional_headers=headers)
-            self._configured = False
-            self._wav_header_sent = False
+            self._reset_session_state()
 
             await self._send_config()
             await self._call_event_handler("on_connected")
@@ -253,14 +313,14 @@ class SpekoSTTService(WebsocketSTTService):
 
     async def _disconnect_websocket(self):
         try:
-            if self._websocket and self._websocket.state is State.OPEN:
-                await self._websocket.close()
+            websocket = self._open_socket()
+            if websocket is not None:
+                await websocket.close()
         except Exception as exc:
             await self.push_error(error_msg=f"Error closing websocket: {exc}", exception=exc)
         finally:
             self._websocket = None
-            self._configured = False
-            self._wav_header_sent = False
+            self._reset_session_state()
             await self._call_event_handler("on_disconnected")
 
     def _config_frame(self) -> dict[str, Any]:
@@ -287,27 +347,40 @@ class SpekoSTTService(WebsocketSTTService):
         # routing language, which stays benchmark-valid for the selector.
         if isinstance(settings.language, str) and settings.language:
             config["sttOptions"] = {"language": settings.language}
+        if isinstance(settings.model, str) and settings.model:
+            # Said out loud rather than dropped on the floor: the config frame
+            # has no model field, so a pin here changes nothing. See
+            # SpekoSTTSettings.
+            logger.warning(
+                f"{self}: settings.model={settings.model!r} is ignored - the gateway's "
+                "transcribe stream takes no model pin. Constrain the provider instead, "
+                "e.g. SpekoPolicy(stt=[...])."
+            )
         return config
 
     async def _send_config(self):
         await self._send_json(self._config_frame())
         self._configured = True
 
-    async def _send_json(self, payload: dict[str, Any]):
+    def _open_socket(self):
+        """The websocket when it is usable for sending, otherwise `None`."""
         websocket = self._websocket
         if websocket is None or websocket.state is not State.OPEN:
+            return None
+        return websocket
+
+    async def _send_json(self, payload: dict[str, Any]):
+        websocket = self._open_socket()
+        if websocket is None:
             return
         try:
             await websocket.send(json.dumps(payload, separators=(",", ":")))
         except websockets.exceptions.ConnectionClosed as exc:
             logger.warning(f"{self}: websocket closed while sending {payload.get('type')}: {exc}")
 
-    async def _send_end(self):
-        await self._send_json({"type": "end"})
-
     async def _send_audio(self, audio: bytes):
-        websocket = self._websocket
-        if websocket is None or websocket.state is not State.OPEN or not self._configured:
+        websocket = self._open_socket()
+        if websocket is None or not self._configured:
             return
         try:
             if not self._wav_header_sent:
@@ -318,6 +391,41 @@ class SpekoSTTService(WebsocketSTTService):
             await websocket.send(audio)
         except websockets.exceptions.ConnectionClosed as exc:
             logger.warning(f"{self}: websocket closed while sending audio: {exc}")
+
+    async def _finish_stream(self):
+        """Send `end` and wait, bounded, for the gateway to finish the stream."""
+        if self._open_socket() is None:
+            return
+
+        # The base class retries a receive loop that ends on its own. This one
+        # is about to end because we asked it to, so the teardown is marked
+        # intentional before `end` goes out - otherwise the gateway's reply to
+        # our own `end` reads as a dropped connection and reopens the session.
+        # (`flush`, sent from `_handle_vad_user_stopped_speaking`, is a
+        # different frame and does not end anything.)
+        self._disconnecting = True
+        # Opt-in keepalive would otherwise push silence into a stream we have
+        # just declared finished, in the window this method waits out.
+        await self._cancel_keepalive_task()
+        self._stream_finished.clear()
+        await self._send_json({"type": "end"})
+
+        receive_task = self._receive_task
+        if self._final_transcript_timeout_s is None or receive_task is None or receive_task.done():
+            # Nobody is reading the socket, so the reply has nowhere to land and
+            # waiting for it would just burn the timeout.
+            return
+
+        try:
+            await asyncio.wait_for(
+                self._stream_finished.wait(), timeout=self._final_transcript_timeout_s
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"{self}: gateway did not finish the stream within "
+                f"{self._final_transcript_timeout_s}s of `end`; closing anyway. "
+                "A final transcript still in flight is lost."
+            )
 
     #
     # Receive
@@ -344,33 +452,41 @@ class SpekoSTTService(WebsocketSTTService):
         if websocket is None:
             raise RuntimeError(f"{self} websocket is not connected")
 
-        async for message in websocket:
-            if isinstance(message, bytes):
-                continue
-            try:
-                frame = json.loads(message)
-            except json.JSONDecodeError:
-                logger.warning(f"{self}: received non-JSON message: {message!r}")
-                continue
+        try:
+            async for message in websocket:
+                if isinstance(message, bytes):
+                    continue
+                try:
+                    frame = json.loads(message)
+                except json.JSONDecodeError:
+                    logger.warning(f"{self}: received non-JSON message: {message!r}")
+                    continue
 
-            kind = frame.get("type")
-            if kind == "ready":
-                self._provider = frame.get("provider")
-                self._model = frame.get("model")
-                logger.debug(f"{self}: transcribing via {self._provider}/{self._model}")
-            elif kind == "transcript":
-                await self._handle_transcript_frame(frame)
-            elif kind == "error":
-                # Non-fatal on purpose: a ServiceSwitcher can fail over on it.
-                await self._report_error(
-                    ErrorFrame(
-                        error=f"Speko transcribe error ({frame.get('code')}): {frame.get('message')}",
-                        processor=self,
+                kind = frame.get("type")
+                if kind == "ready":
+                    self._provider = frame.get("provider")
+                    self._model = frame.get("model")
+                    logger.debug(f"{self}: transcribing via {self._provider}/{self._model}")
+                elif kind == "transcript":
+                    await self._handle_transcript_frame(frame)
+                elif kind == "error":
+                    # Non-fatal on purpose: a ServiceSwitcher can fail over on it.
+                    await self._report_error(
+                        ErrorFrame(
+                            error=(
+                                f"Speko transcribe error ({frame.get('code')}): "
+                                f"{frame.get('message')}"
+                            ),
+                            processor=self,
+                        )
                     )
-                )
-            elif kind == "end":
-                logger.debug(f"{self}: gateway ended the stream")
-                break
+                elif kind == "end":
+                    logger.debug(f"{self}: gateway ended the stream")
+                    break
+        finally:
+            # In a `finally` so a socket that dies mid-stream releases a waiting
+            # `stop()` immediately instead of making it serve the full timeout.
+            self._stream_finished.set()
 
     async def _handle_transcript_frame(self, frame: dict[str, Any]):
         text = frame.get("text") or ""
@@ -388,18 +504,13 @@ class SpekoSTTService(WebsocketSTTService):
 
         is_final = bool(frame.get("isFinal"))
         language = self._language()
+        frame_class = TranscriptionFrame if is_final else InterimTranscriptionFrame
+        await self.push_frame(
+            frame_class(text, self._user_id, time_now_iso8601(), language, result=frame)
+        )
         if is_final:
-            await self.push_frame(
-                TranscriptionFrame(text, self._user_id, time_now_iso8601(), language, result=frame)
-            )
             await self._handle_transcription(
                 transcript=text,
                 is_final=True,
                 language=None if language is None else str(language.value),
-            )
-        else:
-            await self.push_frame(
-                InterimTranscriptionFrame(
-                    text, self._user_id, time_now_iso8601(), language, result=frame
-                )
             )

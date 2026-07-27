@@ -10,4 +10,4 @@ Read by hatchling at build time (`tool.hatch.version.path`), so this is the
 single place the version is declared.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"

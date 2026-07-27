@@ -19,11 +19,19 @@ it speaks the OpenAI chat-completions format, which the Speko gateway does not
 serve. Constructing it against the default base URL raises. It is not used
 here, so this example runs end to end.)
 
+This file imports more than the `pipecat-speko` runtime: a VAD, a WebRTC
+transport, an LLM and Pipecat's dev runner. Those are the `examples` extra, and
+they are not dependencies of the library.
+
 Run it::
 
+    pip install "pipecat-speko[examples]"
     export SPEKO_API_KEY=...
     export OPENAI_API_KEY=...
     python examples/foundational.py --transport webrtc
+
+Then open the URL it prints. `--transport daily` needs one more package,
+`pip install "pipecat-ai[daily]"`, and is imported only if you ask for it.
 
 Tested with Pipecat 1.6.0.
 """
@@ -43,11 +51,10 @@ from pipecat.processors.aggregators.llm_response_universal import (
 )
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
+from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
 from pipecat.workers.runner import WorkerRunner
 
-from pipecat.services.openai.llm import OpenAILLMService
 from pipecat_speko import SpekoPolicy, SpekoSTTService, SpekoTTSService
 
 load_dotenv(override=True)
@@ -58,8 +65,21 @@ SYSTEM = (
     "be spoken. Respond in a creative, helpful and brief way."
 )
 
+
+def daily_params():
+    """Daily transport parameters.
+
+    `daily-python` is imported here rather than at module scope, so running
+    `--transport webrtc` does not require a package that path never touches.
+    `create_transport` only calls the factory for the transport you asked for.
+    """
+    from pipecat.transports.daily.transport import DailyParams
+
+    return DailyParams(audio_in_enabled=True, audio_out_enabled=True)
+
+
 transport_params = {
-    "daily": lambda: DailyParams(audio_in_enabled=True, audio_out_enabled=True),
+    "daily": daily_params,
     "webrtc": lambda: TransportParams(audio_in_enabled=True, audio_out_enabled=True),
 }
 

@@ -43,6 +43,14 @@ class GatewayBehaviour:
         stt_transcripts: Frames the websocket pushes after `ready`. Each is a
             dict merged over `{"type": "transcript"}`.
         stt_error: When set, the websocket sends this error frame instead.
+        stt_final_on_end: A transcript the gateway emits only in reply to
+            `{"type": "end"}`, the way the real one finalizes on the flush.
+            Merged over `{"type": "transcript"}`.
+        stt_end_finalize_delay_s: How long the reply to `end` takes.
+            api.speko.dev measured 209ms median, 295ms worst, across three
+            providers.
+        stt_ignore_end: Swallow `end` and hold the socket open, so the bounded
+            wait in `stop()` is the only thing that ends the teardown.
         llm_chunks: Text deltas the chat stream emits.
         llm_first_token_delay_s: Seconds before the first chat event.
         llm_tool_call: When set, the chat stream emits this tool call instead
@@ -58,6 +66,9 @@ class GatewayBehaviour:
     tts_inter_chunk_delay_s: float = 0.0
     stt_transcripts: list[dict[str, Any]] = field(default_factory=list)
     stt_error: dict[str, Any] | None = None
+    stt_final_on_end: dict[str, Any] | None = None
+    stt_end_finalize_delay_s: float = 0.0
+    stt_ignore_end: bool = False
     llm_chunks: list[str] = field(default_factory=lambda: ["Hello", " there"])
     llm_first_token_delay_s: float = 0.0
     llm_tool_call: dict[str, Any] | None = None
@@ -205,6 +216,14 @@ class MockGateway:
                 for transcript in self.behaviour.stt_transcripts:
                     await websocket.send_json({"type": "transcript", **transcript})
             elif kind == "end":
+                if self.behaviour.stt_ignore_end:
+                    continue
+                if self.behaviour.stt_end_finalize_delay_s:
+                    await asyncio.sleep(self.behaviour.stt_end_finalize_delay_s)
+                if self.behaviour.stt_final_on_end is not None:
+                    await websocket.send_json(
+                        {"type": "transcript", **self.behaviour.stt_final_on_end}
+                    )
                 await websocket.send_json({"type": "end"})
                 await websocket.close()
 

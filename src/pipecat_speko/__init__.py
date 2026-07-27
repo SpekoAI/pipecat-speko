@@ -32,7 +32,7 @@ Tested with Pipecat 1.6.0.
 from .common import RouteInfo
 from .llm import SilentLLMError, SpekoLLMService, SpekoLLMSettings
 from .policy import SpekoPolicy, coerce_policy
-from .stt import SpekoSTTService, SpekoSTTSettings
+from .stt import DEFAULT_FINAL_TRANSCRIPT_TIMEOUT_S, SpekoSTTService, SpekoSTTSettings
 from .tts import (
     DEFAULT_FIRST_BYTE_TIMEOUT_S,
     SilentUpstreamError,
@@ -43,6 +43,7 @@ from .tts import (
 from .version import __version__
 
 __all__ = [
+    "DEFAULT_FINAL_TRANSCRIPT_TIMEOUT_S",
     "DEFAULT_FIRST_BYTE_TIMEOUT_S",
     "RouteInfo",
     "SilentLLMError",

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import pytest
+from loguru import logger
 from pipecat.frames.frames import (
     ErrorFrame,
     InputAudioRawFrame,
@@ -142,6 +143,32 @@ async def test_gateway_error_becomes_a_non_fatal_error_frame(gateway):
     assert "NO_PROVIDER_AVAILABLE" in errors[0].error
     assert errors[0].fatal is False
     assert errors[0].processor is stt
+
+
+@pytest.mark.parametrize("behaviour", [TRANSCRIPTS])
+async def test_a_model_pin_is_dropped_and_said_out_loud(gateway):
+    """The transcribe stream takes no model pin, so the settings field warns.
+
+    Verified against api.speko.dev: `model`, `modelId`, `sttOptions.model` and
+    `constraints.allowedModels` all leave the selection at smallest/pulse and
+    raise no error, including for a model id that does not exist. There is
+    nothing to send a pin in. 0.1.0 documented `model` as a pin and then never
+    read it, which is the worst of both - the caller believes the pin took.
+    """
+    warnings: list[str] = []
+    sink = logger.add(lambda message: warnings.append(message), level="WARNING")
+    try:
+        stt = build_stt(gateway, settings=SpekoSTTService.Settings(model="nova-3"))
+        await run_test(
+            stt, frames_to_send=[audio_frame(), SleepFrame(0.4)], expected_down_frames=None
+        )
+    finally:
+        logger.remove(sink)
+
+    config = gateway.record.stt_configs[0]
+    assert "model" not in config
+    assert "model" not in config.get("sttOptions", {})
+    assert any("nova-3" in w and "ignored" in w for w in warnings), warnings
 
 
 @pytest.mark.parametrize("behaviour", [TRANSCRIPTS])
