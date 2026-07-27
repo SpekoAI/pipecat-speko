@@ -49,7 +49,10 @@ Website = "https://speko.dev"
 Changelog = "https://github.com/SpekoAI/pipecat-speko/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-asyncio>=0.24"]
+# pytest-timeout is the net under the bounded wait in `SpekoSTTService.stop()`.
+# If that wait ever regressed to an unbounded await, the suite would hang
+# instead of failing, and a hung CI job reads as a slow one.
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "pytest-timeout>=2.3"]
 
 # What `examples/foundational.py` needs on top of the library, and nothing the
 # library itself needs. 0.1.0 shipped that file importing python-dotenv,
@@ -75,3 +78,7 @@ include = ["/src", "/tests", "/examples", "/README.md", "/CHANGELOG.md", "/LICEN
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+# Well above the slowest test (a few seconds) and well below "nobody noticed
+# CI was wedged". Every deadline in this package is bounded; this makes a
+# regression of that property fail rather than hang.
+timeout = 60

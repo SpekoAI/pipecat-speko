@@ -400,7 +400,9 @@ class SpekoSTTService(WebsocketSTTService):
         # The base class retries a receive loop that ends on its own. This one
         # is about to end because we asked it to, so the teardown is marked
         # intentional before `end` goes out - otherwise the gateway's reply to
-        # our own flush reads as a dropped connection and reopens the session.
+        # our own `end` reads as a dropped connection and reopens the session.
+        # (`flush`, sent from `_handle_vad_user_stopped_speaking`, is a
+        # different frame and does not end anything.)
         self._disconnecting = True
         # Opt-in keepalive would otherwise push silence into a stream we have
         # just declared finished, in the window this method waits out.

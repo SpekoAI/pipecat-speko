@@ -41,6 +41,15 @@ FINALIZES_ON_END = GatewayBehaviour(
 
 NEVER_ANSWERS_END = GatewayBehaviour(stt_ignore_end=True)
 
+# Exaggerated finalize delay, used only where a test asserts on the clock: the
+# harness itself costs a few hundred milliseconds, so the signal has to be
+# bigger than that noise to mean anything.
+SLOW_FINALIZE_DELAY_S = 1.5
+SLOW_TO_FINALIZE = GatewayBehaviour(
+    stt_final_on_end={"text": "what is the capital of France", "isFinal": True, "confidence": 1},
+    stt_end_finalize_delay_s=SLOW_FINALIZE_DELAY_S,
+)
+
 
 def build_stt(gateway, **kwargs) -> SpekoSTTService:
     """A service pointed at the mock gateway."""
@@ -88,17 +97,80 @@ async def test_finishing_the_stream_does_not_reopen_the_session(gateway):
     assert len(gateway.record.stt_configs) == 1
 
 
-@pytest.mark.parametrize("behaviour", [FINALIZES_ON_END])
-async def test_timeout_none_skips_the_wait(gateway):
-    """The opt-out is honest: no wait, and the late transcript is gone."""
+@pytest.mark.parametrize("behaviour", [SLOW_TO_FINALIZE])
+async def test_timeout_none_drops_the_late_transcript(gateway):
+    """The opt-out is honest: the transcript the gateway was about to send is gone.
+
+    No clock assertion here on purpose. This gateway is asleep in its `end`
+    handler, so it cannot answer the websocket close frame either, and the
+    close handshake spends the same 1.5s the wait would have. What `None`
+    actually buys is measured in the next test, against a gateway that stays
+    responsive.
+    """
     stt = build_stt(gateway, final_transcript_timeout_s=None)
 
     received_down, _ = await run_test(
-        stt, frames_to_send=[audio_frame(), SleepFrame(0.2)], expected_down_frames=None
+        stt, frames_to_send=[audio_frame(), SleepFrame(0.1)], expected_down_frames=None
     )
 
     assert "end" in gateway.record.stt_client_frames
     assert finals(received_down) == []
+
+
+@pytest.mark.parametrize("behaviour", [NEVER_ANSWERS_END])
+async def test_timeout_none_costs_nothing_where_the_default_would_wait(gateway):
+    """The opt-out is measurable, not just documented.
+
+    Both runs face a gateway that swallows `end` and keeps reading, so the
+    close handshake is prompt either way and the only difference on the clock
+    is the wait itself. Measuring the pair rather than an absolute means the
+    harness overhead cancels out.
+    """
+    bound = 1.5
+    frames = [audio_frame(), SleepFrame(0.1)]
+
+    started = time.monotonic()
+    await run_test(
+        build_stt(gateway, final_transcript_timeout_s=None),
+        frames_to_send=frames,
+        expected_down_frames=None,
+    )
+    skipped = time.monotonic() - started
+
+    started = time.monotonic()
+    await run_test(
+        build_stt(gateway, final_transcript_timeout_s=bound),
+        frames_to_send=frames,
+        expected_down_frames=None,
+    )
+    waited = time.monotonic() - started
+
+    assert waited - skipped > bound * 0.5, (
+        f"waited {waited:.2f}s vs skipped {skipped:.2f}s; the bound is not being spent"
+    )
+    assert skipped < bound, f"timeout=None spent {skipped:.2f}s waiting on something"
+
+
+@pytest.mark.parametrize("behaviour", [SLOW_TO_FINALIZE])
+async def test_the_wait_ends_on_the_gateway_not_on_the_clock(gateway):
+    """The default is a ceiling, not a cost.
+
+    The gateway takes 1.5s here and the bound is 10s, so a shutdown that pays
+    anything close to the bound is waiting on a timer rather than on the
+    acknowledgement.
+    """
+    stt = build_stt(gateway, final_transcript_timeout_s=10.0)
+
+    started = time.monotonic()
+    received_down, _ = await run_test(
+        stt, frames_to_send=[audio_frame(), SleepFrame(0.1)], expected_down_frames=None
+    )
+    elapsed = time.monotonic() - started
+
+    assert finals(received_down) == ["what is the capital of France"]
+    assert elapsed < SLOW_FINALIZE_DELAY_S + 2.0, (
+        f"shutdown took {elapsed:.2f}s; the wait should end when the gateway answers"
+    )
 
 
 @pytest.mark.parametrize("behaviour", [NEVER_ANSWERS_END])
