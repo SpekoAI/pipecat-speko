@@ -21,6 +21,14 @@ from pipecat_speko.common import DEFAULT_BASE_URL, resolve_base_url
 from pipecat_speko.policy import Objective, OptimizeFor, Stage
 
 
+class ExtendedSpekoPolicy(SpekoPolicy):
+    """Representative downstream extension that inherits pickle migration."""
+
+    def __init__(self, *, tenant_id: str, **kwargs):
+        super().__init__(**kwargs)
+        object.__setattr__(self, "tenant_id", tenant_id)
+
+
 def test_key_policy_is_the_zero_config_default_with_legacy_builders():
     policy = SpekoPolicy()
     assert policy.language == "en"
@@ -134,6 +142,24 @@ def test_current_policy_pickle_and_copy_preserve_language_provenance():
             assert restored.headers() == policy.headers()
         assert copy.copy(policy) == policy
         assert copy.deepcopy(policy) == policy
+
+
+def test_policy_pickle_preserves_subclass_fields():
+    extended = ExtendedSpekoPolicy(
+        tenant_id="tenant-123",
+        language="en",
+        objective="latency",
+    )
+
+    for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+        restored = pickle.loads(pickle.dumps(extended, protocol=protocol))
+        assert type(restored) is ExtendedSpekoPolicy
+        assert restored == extended
+        assert restored.tenant_id == "tenant-123"
+        assert restored.headers() == {
+            "X-Speko-Objective": "latency",
+            "X-Speko-Language": "en",
+        }
 
 
 def test_base_url_defaults_and_honors_environment(monkeypatch):

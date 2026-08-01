@@ -281,7 +281,11 @@ class SpekoPolicy:
                 f"Unsupported SpekoPolicy pickle state: {type(state).__name__}."
             )
         historical = "language_explicit" not in state
-        self.__init__(
+        # Invoke the base initializer directly. ``self.__init__`` would
+        # dispatch to a subclass constructor whose required arguments are not
+        # part of SpekoPolicy's base migration contract.
+        SpekoPolicy.__init__(
+            self,
             language=state.get("language", _DEFAULT_LANGUAGE),
             region=state.get("region", "global"),
             optimize_for=state.get("optimize_for"),
@@ -298,6 +302,30 @@ class SpekoPolicy:
                 True if historical else state.get("language_explicit", False)
             ),
         )
+
+        # Subclasses inherit this migration hook, so their fields arrive in
+        # the same state mapping as the base policy fields. Reapply every
+        # unknown value after the validated base initializer has completed;
+        # dropping them would make an otherwise successful pickle round-trip
+        # lossy for downstream policy subclasses.
+        base_fields = {
+            "language",
+            "region",
+            "optimize_for",
+            "stt",
+            "llm",
+            "tts",
+            "s2s",
+            "extra_intent",
+            "objective",
+            "allow",
+            "deny",
+            "max_price",
+            "language_explicit",
+        }
+        for name, value in state.items():
+            if name not in base_fields:
+                object.__setattr__(self, name, value)
 
     def _comparison_key(self) -> tuple[Any, ...]:
         """Dataclass values plus the wire-significant language explicitness."""

@@ -25,6 +25,13 @@ from pipecat_speko.common import (
 )
 
 
+@dataclass(frozen=True)
+class ExtendedRouteInfo(RouteInfo):
+    """Representative downstream extension that inherits pickle migration."""
+
+    trace_id: str = "trace-default"
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
@@ -224,3 +231,19 @@ def test_current_route_info_pickle_preserves_explicit_route():
         restored = pickle.loads(pickle.dumps(explicit, protocol=protocol))
         assert restored == explicit
         assert replace(restored, model="chirp-4").route == "raw/provider-route"
+
+
+def test_route_info_pickle_preserves_subclass_fields():
+    extended = ExtendedRouteInfo(
+        "Google Cloud",
+        "chirp-3",
+        route="raw/provider-route",
+        trace_id="trace-123",
+    )
+
+    for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+        restored = pickle.loads(pickle.dumps(extended, protocol=protocol))
+        assert type(restored) is ExtendedRouteInfo
+        assert restored == extended
+        assert restored.trace_id == "trace-123"
+        assert restored.route == "raw/provider-route"

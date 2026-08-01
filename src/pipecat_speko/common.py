@@ -118,6 +118,15 @@ class RouteInfo:
             object.__setattr__(self, name, state.get(name, default))
         self.__post_init__()
 
+        # A subclass without its own __setstate__ delegates its complete
+        # pickle state here. Restore fields that do not belong to RouteInfo as
+        # well as the explicitly migrated base fields above; otherwise a
+        # round-trip silently strips every subclass attribute.
+        base_fields = {name for name, _default in defaults}
+        for name, value in state.items():
+            if name not in base_fields:
+                object.__setattr__(self, name, value)
+
 
 def _int_or_none(value: str | None) -> int | None:
     if value is None:
