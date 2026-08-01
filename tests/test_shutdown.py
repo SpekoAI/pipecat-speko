@@ -320,6 +320,24 @@ async def test_end_send_is_inside_the_graceful_stop_deadline(gateway):
     await asyncio.sleep(0)
 
 
+async def test_websocket_close_is_inside_the_graceful_stop_deadline(gateway):
+    """A peer that ignores close cannot outlive the advertised stop ceiling."""
+    websocket = HangingCloseWebSocket()
+    stt = build_stt(gateway, final_transcript_timeout_s=0.05)
+    stt._websocket = websocket  # noqa: SLF001
+    stt._configured = True  # noqa: SLF001
+
+    started = time.monotonic()
+    await stt.stop(EndFrame())
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 0.2
+    assert websocket.aborted is True
+    assert stt._websocket is None  # noqa: SLF001
+    websocket.release.set()
+    await asyncio.sleep(0)
+
+
 async def test_cancellation_does_not_wait_for_an_uncooperative_close(gateway):
     """Cancellation aborts transport without joining a stuck close coroutine."""
     websocket = HangingCloseWebSocket()

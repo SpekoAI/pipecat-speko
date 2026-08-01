@@ -148,6 +148,27 @@ async def _retire_task_before_deadline(
     _consume_task_result(task)
 
 
+async def _retire_awaitable_without_peer_wait(awaitable: Awaitable[Any]) -> None:
+    """Give prompt cleanup one loop turn, then cancel and detach it.
+
+    This is for a setup task that is already handling cancellation. It lets a
+    local, non-blocking ``close()`` finish, but never joins a peer-controlled
+    close handshake or a coroutine that suppresses its own cancellation.
+    """
+    task = asyncio.ensure_future(awaitable)
+    try:
+        await asyncio.sleep(0)
+    except asyncio.CancelledError:
+        task.cancel()
+        task.add_done_callback(_consume_task_result)
+        raise
+    if task.done():
+        _consume_task_result(task)
+        return
+    task.cancel()
+    task.add_done_callback(_consume_task_result)
+
+
 class _AuthenticatedWebSocketConnect(_WebSocketConnect):
     """A WebSocket connector that keeps STT credentials on one origin.
 
@@ -236,6 +257,7 @@ class SpekoSTTService(WebsocketSTTService):
         interim_results: bool = True,
         confidence_threshold: float = 0.5,
         send_flush_on_speech_end: bool = False,
+        keepalive_timeout: float | None = None,
         final_transcript_timeout_s: float | None = DEFAULT_FINAL_TRANSCRIPT_TIMEOUT_S,
         session_id: str | None = None,
         ttfs_p99_latency: float | None = None,
@@ -263,6 +285,10 @@ class SpekoSTTService(WebsocketSTTService):
                 production router recognizes `{"type": "end"}` rather than a
                 flush control frame, so a true value is ignored with a
                 deprecation warning.
+            keepalive_timeout: Accepted for Pipecat constructor compatibility,
+                but disabled with a warning. The streaming protocol has no
+                out-of-band keepalive frame, so silence would be indistinguishable
+                from caller audio after the one WAV header.
             final_transcript_timeout_s: Whole graceful-stop deadline in
                 seconds, covering the `{"type": "end"}` send, final gateway
                 response, and websocket close. Default 2.0; see
@@ -297,6 +323,10 @@ class SpekoSTTService(WebsocketSTTService):
             sample_rate=sample_rate,
             ttfs_p99_latency=ttfs_p99_latency,
             settings=default_settings,
+            # Pipecat's keepalive is raw silence. This endpoint treats every
+            # binary byte after its one WAV header as caller audio, so there is
+            # no protocol-safe place to inject it.
+            keepalive_timeout=None,
             **kwargs,
         )
 
@@ -308,6 +338,13 @@ class SpekoSTTService(WebsocketSTTService):
         self._confidence_threshold = confidence_threshold
         self._warned_legacy_options: set[str] = set()
         self._warned_unsupported_options: set[str] = set()
+        if keepalive_timeout is not None:
+            self._warn_unsupported_option(
+                "keepalive_timeout",
+                "keepalive_timeout is disabled: /v1/transcribe/stream has no "
+                "out-of-band keepalive frame, and injected silence would be "
+                "indistinguishable from caller audio",
+            )
         self._validate_streaming_policy()
         if send_flush_on_speech_end:
             self._warn_legacy_option(
@@ -335,9 +372,8 @@ class SpekoSTTService(WebsocketSTTService):
         self._receive_task = None
         self._configured = False
         self._wav_header_sent = False
-        # The WAV header and its first PCM payload are one wire transaction.
-        # Keepalive and caller audio may arrive concurrently; without a lock,
-        # both can observe `_wav_header_sent == False` and emit two headers.
+        # The WAV header and its first PCM payload are one wire transaction, so
+        # concurrent caller sends cannot both observe an unsent header.
         self._audio_send_lock = asyncio.Lock()
         self._provider: str | None = None
         self._model: str | None = None
@@ -663,6 +699,23 @@ class SpekoSTTService(WebsocketSTTService):
             )
             if success:
                 await self._replay_reconnect_audio()
+            elif self._reconnect_audio_buffer:
+                count = len(self._reconnect_audio_buffer)
+                # Stop buffering before reporting the loss. The callback is an
+                # await boundary; audio arriving there must take run_stt's
+                # fail-closed unconfigured path instead of entering a buffer
+                # that this reconnect cycle is about to clear.
+                self._reconnect_audio_buffer.clear()
+                self._reconnecting = False
+                error = ErrorFrame(
+                    error=(
+                        f"Speko transcription did not send {count} buffered audio "
+                        f"frame{'s' if count != 1 else ''} because automatic "
+                        "reconnection failed"
+                    ),
+                    processor=self,
+                )
+                await (report_error or self._report_error)(error)
             return success
         finally:
             self._reconnecting = False
@@ -733,7 +786,7 @@ class SpekoSTTService(WebsocketSTTService):
 
             await self._send_config()
             await self._call_event_handler("on_connected")
-        except BaseException:  # cancellation also owns partial-socket cleanup
+        except BaseException as setup_error:  # includes setup cancellation
             # A successful handshake is not a usable STT connection until its
             # config frame has been sent. Close a half-initialized socket and
             # restore the last completed route before propagating the original
@@ -745,12 +798,31 @@ class SpekoSTTService(WebsocketSTTService):
             self._provider = previous_provider
             self._model = previous_model
             if websocket is not None:
-                try:
-                    await websocket.close()
-                except BaseException as close_error:  # retain the setup failure
-                    logger.warning(
-                        f"{self}: error closing a partially connected websocket: {close_error}"
-                    )
+                # Failed setup never owns caller audio, so abort it before the
+                # first await after hiding the local socket. A concurrent
+                # service cancellation therefore cannot miss a live transport.
+                self._abort_websocket(websocket)
+                if isinstance(setup_error, asyncio.CancelledError):
+                    await _retire_awaitable_without_peer_wait(websocket.close())
+                else:
+                    deadline = self._teardown_deadline
+                    if deadline is None:
+                        deadline = time.monotonic() + _CONTROL_TEARDOWN_TIMEOUT_S
+                    try:
+                        await _await_before_deadline(websocket.close(), deadline)
+                    except _STTTeardownDeadlineElapsed:
+                        logger.warning(
+                            f"{self}: partial websocket close exceeded its "
+                            "teardown budget"
+                        )
+                    except asyncio.CancelledError:
+                        self._abort_websocket(websocket)
+                        raise
+                    except BaseException as close_error:  # retain setup failure
+                        logger.warning(
+                            f"{self}: error closing a partially connected "
+                            f"websocket: {close_error}"
+                        )
             raise
 
     async def _disconnect_websocket(self):
@@ -840,19 +912,17 @@ class SpekoSTTService(WebsocketSTTService):
         except websockets.exceptions.ConnectionClosed as exc:
             logger.warning(f"{self}: websocket closed while sending {payload.get('type')}: {exc}")
 
+    def _create_keepalive_task(self):
+        """Disable Pipecat's silence keepalive for this single-WAV stream."""
+        self._keepalive_task = None
+
     def _is_keepalive_ready(self) -> bool:
-        """Send silence only after this connection's config is complete."""
-        return (
-            self._configured
-            and not self._disconnecting
-            and not self._reconnecting
-            and self._open_socket() is not None
-        )
+        """Keepalive audio is never protocol-safe on this stream."""
+        return False
 
     async def _send_keepalive(self, silence: bytes):
-        """Send keepalive silence through the same WAV-framed audio path."""
-        if not await self._send_audio(silence):
-            raise ConnectionError(f"{self} could not send STT keepalive audio")
+        """Ignore a defensive direct call without writing silence as speech."""
+        _ = silence
 
     async def _send_audio(self, audio: bytes) -> bool:
         async with self._audio_send_lock:
@@ -882,8 +952,8 @@ class SpekoSTTService(WebsocketSTTService):
         # intentional before `end` goes out - otherwise the gateway's reply to
         # our own `end` reads as a dropped connection and reopens the session.
         self._disconnecting = True
-        # Opt-in keepalive would otherwise push silence into a stream we have
-        # just declared finished, in the window this method waits out.
+        # Defensive cleanup for a task installed by older code or a test. This
+        # adapter never creates one because silence is caller-visible audio.
         await self._cancel_keepalive_task()
         self._stream_finished.clear()
 

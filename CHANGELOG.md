@@ -47,10 +47,12 @@ All notable changes to `pipecat-speko` are recorded here.
   reconnect setup failures. Retain the 0.1 `keywords`, `prompt`, and flush
   options as warning-only compatibility inputs because the current Router has
   no corresponding controls.
-- Serialize STT keepalive and caller audio behind one WAV-header transaction,
-  buffer and replay audio across automatic receive-loop reconnects, and bound
-  the complete graceful-stop path (end send, final response, and close) with
-  one deadline. Cancellation now aborts an uncooperative peer immediately.
+- Disable Pipecat's silence keepalive for STT because the single-WAV streaming
+  protocol cannot distinguish it from caller audio. Buffer and replay audio
+  across automatic receive-loop reconnects, explicitly report buffered speech
+  that cannot be replayed, and bound the complete graceful-stop path (end send,
+  final response, and close) with one deadline. Cancellation now aborts an
+  uncooperative peer immediately.
 - Isolate malformed, overlong, or excessively nested STT JSON values and
   invalid transcript fields so one bad provider event cannot terminate the
   receive loop or suppress later valid transcripts.

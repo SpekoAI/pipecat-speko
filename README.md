@@ -310,11 +310,13 @@ as soon as the gateway acknowledges the end. Set
 a short local close bound. `cancel()` aborts immediately without waiting on the
 peer.
 
-Opt-in Pipecat keepalive silence uses the same WAV-framed send path as real
-audio. The adapter serializes both paths so every connection receives exactly
-one WAV header, even if keepalive and caller audio begin concurrently. Audio
-that arrives during an automatic receive-loop reconnect is buffered and
-replayed in order before new live audio can overtake it.
+Pipecat's optional silence keepalive is deliberately disabled for this service,
+with a warning if `keepalive_timeout` is set. The stream has no out-of-band
+keepalive frame: every binary byte after its one WAV header is caller audio, so
+injecting silence would alter the transcription input. Audio that arrives
+during an automatic receive-loop reconnect is buffered and replayed in order
+before new live audio can overtake it. If reconnection fails, the adapter emits
+an error that identifies the buffered audio it could not send.
 
 ## Framework shape
 

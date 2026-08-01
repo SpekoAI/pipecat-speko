@@ -119,25 +119,6 @@ class RecordingWebSocket(OpenWebSocket):
         self.sent.append(payload)
 
 
-class HeaderGateWebSocket(RecordingWebSocket):
-    """Hold the first RIFF send open so a concurrent sender can race it."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.header_started = asyncio.Event()
-        self.release_header = asyncio.Event()
-
-    async def send(self, payload: str | bytes) -> None:
-        self.sent.append(payload)
-        if (
-            isinstance(payload, bytes)
-            and payload.startswith(b"RIFF")
-            and not self.header_started.is_set()
-        ):
-            self.header_started.set()
-            await self.release_header.wait()
-
-
 class CancelledConfigWebSocket(OpenWebSocket):
     """Handshake cancelled while its mandatory config frame is in flight."""
 
@@ -146,6 +127,33 @@ class CancelledConfigWebSocket(OpenWebSocket):
     async def send(self, payload: str | bytes) -> None:
         _ = payload
         raise asyncio.CancelledError
+
+
+class CancelledConfigHangingCloseWebSocket(CancelledConfigWebSocket):
+    """Cancelled config followed by a close that suppresses cancellation."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.aborted = False
+        self.close_started = asyncio.Event()
+        self.close_finished = asyncio.Event()
+        self.release = asyncio.Event()
+        self.transport = self
+
+    async def close(self) -> None:
+        self.close_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            await self.release.wait()
+        finally:
+            self.closed = True
+            self.state = State.CLOSED
+            self.close_finished.set()
+
+    def abort(self) -> None:
+        self.aborted = True
+        self.state = State.CLOSED
 
 
 class FailingEndWebSocket(OpenWebSocket):
@@ -827,30 +835,74 @@ async def test_cancelled_config_send_closes_partial_state(monkeypatch, gateway):
     assert stt._open_socket() is None  # noqa: SLF001
 
 
-async def test_keepalive_uses_the_same_single_wav_header_as_real_audio(gateway):
-    """Opt-in keepalive cannot put raw PCM before RIFF or add a second header."""
-    websocket = HeaderGateWebSocket()
+async def test_cancelled_config_send_never_joins_uncooperative_close(
+    monkeypatch, gateway
+):
+    """Setup cancellation aborts the partial transport without peer waiting."""
+    partial = CancelledConfigHangingCloseWebSocket()
+
+    async def cancel_after_handshake(*args, **kwargs):
+        _ = args, kwargs
+        return partial
+
+    monkeypatch.setattr("pipecat_speko.stt.websocket_connect", cancel_after_handshake)
     stt = build_stt(gateway)
+    setup_task = asyncio.create_task(stt._connect_websocket())  # noqa: SLF001
+    done, _ = await asyncio.wait({setup_task}, timeout=0.1)
+    completed_inside_bound = setup_task in done
+    if not completed_inside_bound:
+        partial.release.set()
+        await asyncio.gather(setup_task, return_exceptions=True)
+
+    assert completed_inside_bound is True
+    with pytest.raises(asyncio.CancelledError):
+        setup_task.result()
+    assert partial.aborted is True
+    assert partial.close_started.is_set()
+    assert stt._websocket is None  # noqa: SLF001
+    assert stt._configured is False  # noqa: SLF001
+
+    partial.release.set()
+    await asyncio.wait_for(partial.close_finished.wait(), timeout=0.1)
+
+
+async def test_opt_in_keepalive_is_disabled_without_writing_silence(gateway):
+    """Pipecat silence can appear neither before RIFF nor amid caller PCM."""
+    websocket = RecordingWebSocket()
+    with pytest.warns(RuntimeWarning, match="keepalive_timeout is disabled"):
+        stt = build_stt(gateway, keepalive_timeout=0.01)
     stt._websocket = websocket  # noqa: SLF001
     stt._sample_rate = 16000  # noqa: SLF001
-
-    assert stt._is_keepalive_ready() is False  # noqa: SLF001
     stt._configured = True  # noqa: SLF001
-    assert stt._is_keepalive_ready() is True  # noqa: SLF001
 
     silence = b"\x00\x00" * 1600
-    keepalive = asyncio.create_task(stt._send_keepalive(silence))  # noqa: SLF001
-    await websocket.header_started.wait()
-    real_audio = asyncio.create_task(stt._send_audio(PCM))  # noqa: SLF001
-    await asyncio.sleep(0)
-    websocket.release_header.set()
-    await keepalive
-    assert await real_audio is True
+    stt._create_keepalive_task()  # noqa: SLF001 - inherited lifecycle hook
+    await stt._send_keepalive(silence)  # noqa: SLF001 - defensive direct call
+    assert await stt._send_audio(PCM) is True  # noqa: SLF001
+    await stt._send_keepalive(silence)  # noqa: SLF001 - no midstream silence
 
     binary = [payload for payload in websocket.sent if isinstance(payload, bytes)]
-    assert len(binary) == 3
+    assert stt._keepalive_task is None  # noqa: SLF001
+    assert stt._is_keepalive_ready() is False  # noqa: SLF001
+    assert len(binary) == 2
     assert binary[0].startswith(b"RIFF")
-    assert binary[1:] == [silence, PCM]
+    assert binary[1] == PCM
+
+
+async def test_unconfigured_audio_surfaces_error_instead_of_silent_drop(gateway):
+    """A reconnect gap is a pipeline error, never a successful empty result."""
+    websocket = RecordingWebSocket()
+    stt = build_stt(gateway)
+    stt._websocket = websocket  # noqa: SLF001
+    stt._configured = False  # noqa: SLF001 - model a socket mid-reconnect
+
+    frames = [frame async for frame in stt.run_stt(PCM)]
+
+    assert len(frames) == 1
+    assert isinstance(frames[0], ErrorFrame)
+    assert "audio was not sent" in frames[0].error
+    assert frames[0].processor is stt
+    assert websocket.sent == []
 
 
 async def test_automatic_reconnect_buffers_and_replays_inflight_audio(
@@ -891,6 +943,56 @@ async def test_automatic_reconnect_buffers_and_replays_inflight_audio(
     assert len(binary) == 4
     assert binary[0].startswith(b"RIFF")
     assert binary[1:] == [first, second, live]
+    assert stt._reconnect_audio_buffer == []  # noqa: SLF001
+    assert stt._reconnecting is False  # noqa: SLF001
+
+
+async def test_failed_automatic_reconnect_reports_buffered_audio_loss(
+    monkeypatch, gateway
+):
+    """Failed replay is fail-closed and identifies speech that was not sent."""
+    reconnect_started = asyncio.Event()
+    reconnect_release = asyncio.Event()
+
+    async def fail_after_release(_self, max_retries=3, report_error=None) -> bool:
+        _ = max_retries, report_error
+        reconnect_started.set()
+        await reconnect_release.wait()
+        return False
+
+    monkeypatch.setattr(WebsocketService, "_try_reconnect", fail_after_release)
+    stt = build_stt(gateway)
+    reported: list[ErrorFrame] = []
+    pipeline_frames: list[ErrorFrame | None] = []
+
+    async def capture_generator(generator) -> None:
+        pipeline_frames.extend([frame async for frame in generator])
+
+    async def report_error(frame: ErrorFrame) -> None:
+        reported.append(frame)
+        # Exercise the callback await boundary. This audio must receive its own
+        # fail-closed error rather than enter the just-failed reconnect buffer.
+        await stt.process_audio_frame(
+            audio_frame(b"\x05\x06"), FrameDirection.DOWNSTREAM
+        )
+
+    monkeypatch.setattr(stt, "process_generator", capture_generator)
+    reconnect_task = asyncio.create_task(
+        stt._try_reconnect(report_error=report_error)  # noqa: SLF001
+    )
+    await reconnect_started.wait()
+    await stt.process_audio_frame(audio_frame(b"\x01\x02"), FrameDirection.DOWNSTREAM)
+    await stt.process_audio_frame(audio_frame(b"\x03\x04"), FrameDirection.DOWNSTREAM)
+
+    reconnect_release.set()
+    assert await reconnect_task is False
+    assert len(reported) == 1
+    assert "2 buffered audio frames" in reported[0].error
+    assert "reconnection failed" in reported[0].error
+    assert reported[0].processor is stt
+    assert len(pipeline_frames) == 1
+    assert isinstance(pipeline_frames[0], ErrorFrame)
+    assert "audio was not sent" in pipeline_frames[0].error
     assert stt._reconnect_audio_buffer == []  # noqa: SLF001
     assert stt._reconnecting is False  # noqa: SLF001
 
