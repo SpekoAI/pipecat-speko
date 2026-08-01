@@ -96,8 +96,10 @@ All notable changes to `pipecat-speko` are recorded here.
   `/v1/synthesize`, while deprecated `spoken_form` remains accepted but is
   ignored with a one-time `DeprecationWarning` because the v1 Router does not
   expose spoken-form normalization.
-- Preserve unknown subclass fields when restoring `RouteInfo` and `SpekoPolicy`
-  pickles while still migrating their explicit base state.
+- Preserve pickle and copy compatibility for downstream `SpekoPolicy` and
+  `RouteInfo` subclasses with inherited dictionaries, nonempty slots, and
+  frozen slotted dataclasses across protocols 0-5. Migrate historical 0.1
+  positional state without invoking subclass post-init hooks.
 - Bound non-200 TTS error reads and interpret bare `audio/pcm` as the Router's
   24 kHz PCM contract. Use independent resampler state per routed response and
   flush its EOF tail before completing the utterance.
@@ -111,6 +113,11 @@ All notable changes to `pipecat-speko` are recorded here.
   sliding `inter_chunk_timeout_s` (default 1.5 seconds) for later audio stalls,
   applied after previously queued PCM playback duration is exhausted, including
   audio queued by an earlier request in the same serialized spoken turn.
+- Keep Pipecat's audio context alive only while a TTS synthesis request is
+  active, so queued-playback credit can safely span gaps longer than Pipecat's
+  three-second idle watchdog without emitting `TTSStoppedFrame` before late
+  healthy audio. Speko's first-output and inter-chunk deadlines still bound
+  provider stalls.
 - Parse and expose `X-Route`, `X-Route-Reason`,
   `X-Speko-Failover-Count`, and `X-Speko-First-Byte-Ms` on service instances
   and debug logs. Treat duplicate ambiguous telemetry headers as absent instead
