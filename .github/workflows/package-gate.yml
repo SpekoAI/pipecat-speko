@@ -1,0 +1,374 @@
+name: Package gate
+
+on:
+  workflow_call:
+    inputs:
+      release:
+        description: Require the triggering tag to match the package and main tip.
+        required: false
+        default: false
+        type: boolean
+    outputs:
+      artifact_id:
+        description: Immutable GitHub artifact ID for the tested distributions.
+        value: ${{ jobs.build.outputs.artifact_id }}
+      artifact_digest:
+        description: GitHub SHA-256 digest for the tested artifact archive.
+        value: ${{ jobs.build.outputs.artifact_digest }}
+      wheel_sha256:
+        description: SHA-256 of the reproduced wheel.
+        value: ${{ jobs.build.outputs.wheel_sha256 }}
+      sdist_sha256:
+        description: SHA-256 of the reproduced source distribution.
+        value: ${{ jobs.build.outputs.sdist_sha256 }}
+
+# This workflow is intentionally secret-free. Callers cannot pass secrets, and
+# neither job can mint an OIDC token.
+permissions:
+  contents: read
+
+env:
+  UV_VERSION: '0.9.7'
+  # PyPI SHA-256 for uv's manylinux2014 x86_64 wheel. Both jobs run on the
+  # matching GitHub-hosted Ubuntu architecture; --require-hashes fails closed
+  # if the index serves any other bootstrap artifact.
+  UV_SHA256: '8cf6bc2482d1293cc630f66b862b494c09acda9b7faff7307ef52667a2b3ad49'
+  ARTIFACT_NAME: pipecat-speko-distributions
+  TZ: UTC
+  LC_ALL: C.UTF-8
+  PYTHONHASHSEED: '0'
+  UV_PYTHON_DOWNLOADS: never
+
+jobs:
+  build:
+    name: Reproduce sdist and wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      artifact_id: ${{ steps.candidate.outputs.artifact-id }}
+      artifact_digest: ${{ steps.candidate.outputs.artifact-digest }}
+      wheel_sha256: ${{ steps.checksums.outputs.wheel_sha256 }}
+      sdist_sha256: ${{ steps.checksums.outputs.sdist_sha256 }}
+
+    steps:
+      - name: Check out the tested revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12.12'
+
+      - name: Install pinned build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'uv==%s --hash=sha256:%s\n' "$UV_VERSION" "$UV_SHA256" \
+            > "$RUNNER_TEMP/uv-bootstrap.txt"
+          python -m pip install --disable-pip-version-check --require-hashes \
+            --only-binary=:all: --no-deps -r "$RUNNER_TEMP/uv-bootstrap.txt"
+
+      - name: Verify release tag and main tip
+        if: inputs.release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" != "tag" || "$GITHUB_REF_NAME" != v* ]]; then
+            echo "A release must be triggered by a v* tag, not $GITHUB_REF." >&2
+            exit 1
+          fi
+
+          # Checking mere ancestry permits a tag on any old main commit. Fetch
+          # the current public main ref without credentials and require the tag
+          # commit to be that exact tip when the release gate runs.
+          git fetch --no-tags origin \
+            "+refs/heads/main:refs/remotes/origin/main"
+          release_commit="$(git rev-parse 'HEAD^{commit}')"
+          main_commit="$(git rev-parse 'refs/remotes/origin/main^{commit}')"
+          if [[ "$release_commit" != "$main_commit" ]]; then
+            echo "Tag $GITHUB_REF_NAME resolves to $release_commit." >&2
+            echo "Current origin/main resolves to $main_commit." >&2
+            echo "Tag the current main tip and retry." >&2
+            exit 1
+          fi
+          echo "$release_commit is the current origin/main tip."
+
+      - name: Read and verify package version
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version_file="src/pipecat_speko/version.py"
+          version="$(sed -nE 's/^__version__ = "([^\"]+)"$/\1/p' "$version_file")"
+          if [[ -z "$version" ]]; then
+            echo "Could not read a single package version from $version_file." >&2
+            exit 1
+          fi
+          if [[ "${{ inputs.release }}" == "true" && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match package version $version." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Building pipecat-speko $version."
+
+      - name: Verify the lock is current
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv lock --check
+          uv export --locked --no-sources --only-group build --no-emit-project \
+            --format requirements.txt \
+            --output-file "$RUNNER_TEMP/build-constraints.txt"
+          uv export --locked --no-sources --only-group package-check \
+            --no-emit-project --format requirements.txt \
+            --output-file "$RUNNER_TEMP/package-check-requirements.txt"
+
+          source_date_epoch="$(git show -s --format=%ct "$GITHUB_SHA")"
+          if [[ ! "$source_date_epoch" =~ ^[0-9]+$ ]] \
+            || (( source_date_epoch < 315532800 )); then
+            echo "Invalid commit timestamp for SOURCE_DATE_EPOCH: $source_date_epoch" >&2
+            exit 1
+          fi
+          echo "SOURCE_DATE_EPOCH=$source_date_epoch" >> "$GITHUB_ENV"
+
+      - name: Build two byte-identical distribution pairs
+        shell: bash
+        run: |
+          set -euo pipefail
+          build_root="$RUNNER_TEMP/reproducible-builds"
+          first="$build_root/first"
+          second="$build_root/second"
+
+          for root in "$first" "$second"; do
+            mkdir -p "$root/src" "$root/dist"
+            # Both snapshots have the same leaf name and come from the exact
+            # tested commit. Neither build sees the checkout or the other cache.
+            git archive --format=tar "$GITHUB_SHA" | tar -xf - -C "$root/src"
+            uv build --no-sources \
+              --build-constraints "$RUNNER_TEMP/build-constraints.txt" \
+              --require-hashes --no-cache \
+              --python "$(command -v python)" \
+              --out-dir "$root/dist" --clear --no-create-gitignore \
+              "$root/src"
+          done
+
+          version="${{ steps.package.outputs.version }}"
+          sdist="pipecat_speko-${version}.tar.gz"
+          wheel="pipecat_speko-${version}-py3-none-any.whl"
+          expected="$(printf '%s\n%s\n' "$sdist" "$wheel" | sort)"
+          for root in "$first" "$second"; do
+            actual="$(find "$root/dist" -maxdepth 1 -type f \
+              -printf '%f\n' | sort)"
+            if [[ "$actual" != "$expected" ]]; then
+              echo "Unexpected distribution set in $root/dist." >&2
+              echo "Actual:" >&2
+              printf '%s\n' "$actual" >&2
+              echo "Expected:" >&2
+              printf '%s\n' "$expected" >&2
+              exit 1
+            fi
+          done
+          for filename in "$sdist" "$wheel"; do
+            test -f "$first/dist/$filename"
+            test -f "$second/dist/$filename"
+            first_sha="$(sha256sum "$first/dist/$filename" | cut -d ' ' -f1)"
+            second_sha="$(sha256sum "$second/dist/$filename" | cut -d ' ' -f1)"
+            if [[ "$first_sha" != "$second_sha" ]] \
+              || ! cmp --silent "$first/dist/$filename" "$second/dist/$filename"; then
+              echo "$filename differs across independent source builds." >&2
+              sha256sum "$first/dist/$filename" "$second/dist/$filename" >&2
+              exit 1
+            fi
+          done
+
+          mkdir -p dist
+          cp "$first/dist/$sdist" "$first/dist/$wheel" dist/
+          echo "Both independent source builds are byte-identical."
+
+      - name: Check distribution metadata strictly
+        shell: bash
+        run: |
+          set -euo pipefail
+          check_root="$RUNNER_TEMP/twine-check"
+          check_venv="$RUNNER_TEMP/twine-venv"
+          mkdir -p "$check_root"
+
+          # Twine and its complete transitive graph come from uv.lock and the
+          # exported hashes above. It receives disposable copies only; the
+          # reproduced candidate bytes in dist/ are never opened by the tool.
+          cp dist/*.tar.gz dist/*.whl "$check_root/"
+          before="$(sha256sum dist/*.tar.gz dist/*.whl)"
+          uv venv --python "$(command -v python)" "$check_venv"
+          uv pip install --python "$check_venv/bin/python" --require-hashes \
+            --no-cache -r "$RUNNER_TEMP/package-check-requirements.txt"
+          "$check_venv/bin/python" -m twine check --strict "$check_root"/*
+          after="$(sha256sum dist/*.tar.gz dist/*.whl)"
+          if [[ "$before" != "$after" ]]; then
+            echo "Distribution bytes changed during metadata validation." >&2
+            printf 'Before:\n%s\nAfter:\n%s\n' "$before" "$after" >&2
+            exit 1
+          fi
+
+      - name: Verify artifact names and create checksums
+        id: checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ steps.package.outputs.version }}"
+          actual="$(find dist -maxdepth 1 -type f -printf '%f\n' | sort)"
+          expected="$(printf '%s\n%s\n' \
+            "pipecat_speko-${version}.tar.gz" \
+            "pipecat_speko-${version}-py3-none-any.whl" | sort)"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "Built files do not match package version $version." >&2
+            echo "Actual:" >&2
+            printf '%s\n' "$actual" >&2
+            echo "Expected:" >&2
+            printf '%s\n' "$expected" >&2
+            exit 1
+          fi
+          mkdir -p _checksums
+          sha256sum dist/*.tar.gz dist/*.whl > _checksums/SHA256SUMS
+          sha256sum --check _checksums/SHA256SUMS
+          wheel_sha256="$(sha256sum "dist/pipecat_speko-${version}-py3-none-any.whl" | cut -d ' ' -f1)"
+          sdist_sha256="$(sha256sum "dist/pipecat_speko-${version}.tar.gz" | cut -d ' ' -f1)"
+          echo "wheel_sha256=$wheel_sha256" >> "$GITHUB_OUTPUT"
+          echo "sdist_sha256=$sdist_sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the candidate distributions
+        id: candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: |
+            dist/*.tar.gz
+            dist/*.whl
+            _checksums/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
+
+  verify:
+    name: Python ${{ matrix.python }} / Pipecat ${{ matrix.pipecat }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.12', '3.13']
+        pipecat: [minimum, latest]
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install pinned test tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'uv==%s --hash=sha256:%s\n' "$UV_VERSION" "$UV_SHA256" \
+            > "$RUNNER_TEMP/uv-bootstrap.txt"
+          python -m pip install --disable-pip-version-check --require-hashes \
+            --only-binary=:all: --no-deps -r "$RUNNER_TEMP/uv-bootstrap.txt"
+
+      # This downloads only the artifact made by the build job in this same
+      # workflow run. GitHub computes and compares the archive digest, while
+      # the next step is the fail-closed file-level SHA-256 gate.
+      - name: Download the candidate distributions
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+
+      - name: Verify candidate checksums
+        run: sha256sum --check _checksums/SHA256SUMS
+
+      - name: Extract installed test inputs from the sdist
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdists=(dist/*.tar.gz)
+          wheels=(dist/*.whl)
+          if (( ${#sdists[@]} != 1 || ${#wheels[@]} != 1 )); then
+            echo "Expected one sdist and one wheel." >&2
+            exit 1
+          fi
+          source_dir="$RUNNER_TEMP/package-source"
+          mkdir -p "$source_dir"
+          tar -xzf "${sdists[0]}" -C "$source_dir" --strip-components=1
+          test -d "$source_dir/tests"
+          test -f "$source_dir/examples/foundational.py"
+          echo "dir=$source_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Clean-install and test the wheel and sdist
+        env:
+          PACKAGE_SOURCE: ${{ steps.source.outputs.dir }}
+          PIPECAT_TARGET: ${{ matrix.pipecat }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          wheel=(dist/*.whl)
+          sdist=(dist/*.tar.gz)
+          if [[ "$PIPECAT_TARGET" == "minimum" ]]; then
+            pipecat_requirement="pipecat-ai==1.6.0"
+          else
+            pipecat_requirement="pipecat-ai>=1.6.0,<1.7"
+          fi
+
+          for kind in wheel sdist; do
+            if [[ "$kind" == "wheel" ]]; then
+              package="${wheel[0]}"
+            else
+              package="${sdist[0]}"
+            fi
+            venv="$RUNNER_TEMP/venv-$kind"
+            uv venv --python python "$venv"
+            uv pip install --python "$venv/bin/python" \
+              "${package}[dev,examples]" "$pipecat_requirement"
+            uv pip check --python "$venv/bin/python"
+
+            EXPECTED_PIPECAT="$PIPECAT_TARGET" \
+              "$venv/bin/python" - <<'PY'
+          import importlib.metadata
+          import os
+          from pathlib import Path
+
+          import pipecat_speko
+
+          package_path = Path(pipecat_speko.__file__).resolve()
+          if "site-packages" not in package_path.parts:
+              raise SystemExit(f"package was not imported from an installed artifact: {package_path}")
+
+          installed = importlib.metadata.version("pipecat-ai")
+          if os.environ["EXPECTED_PIPECAT"] == "minimum" and installed != "1.6.0":
+              raise SystemExit(f"expected Pipecat 1.6.0, installed {installed}")
+          if not installed.startswith("1.6."):
+              raise SystemExit(f"expected a tested Pipecat 1.6.x, installed {installed}")
+          print(f"installed package: {package_path}")
+          print(f"installed pipecat-ai: {installed}")
+          PY
+
+            (
+              # Keep the clean venv outside the working directory. NLTK's
+              # import-hijack guard correctly rejects dependencies beneath
+              # CWD, which would happen if this ran from RUNNER_TEMP itself.
+              cd "$PACKAGE_SOURCE"
+              "$venv/bin/python" -m pytest -q "$PACKAGE_SOURCE/tests"
+              "$venv/bin/pipecat-speko-foundational" --help > /dev/null
+              EXAMPLE_PATH="$PACKAGE_SOURCE/examples/foundational.py" \
+                "$venv/bin/python" - <<'PY'
+          import os
+          import runpy
+
+          runpy.run_path(os.environ["EXAMPLE_PATH"], run_name="ci_example")
+          print("foundational example imported")
+          PY
+            )
+          done

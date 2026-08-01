@@ -1,253 +1,353 @@
 # pipecat-speko
 
-Speko speech-to-text and text-to-speech services for
-[Pipecat](https://github.com/pipecat-ai/pipecat). Route both speech stages
-through one API, with per-language provider ranking and failover, and keep the
-rest of your pipeline unchanged. Bring your own LLM.
+Speko services for [Pipecat](https://github.com/pipecat-ai/pipecat). Route
+speech-to-text, LLM, and text-to-speech calls through one API while keeping the
+rest of the pipeline unchanged.
 
-Tested with Pipecat 1.6.0. Requires `pipecat-ai>=1.6.0,<2`.
-
-Speko is not affiliated with Pipecat. This is a community integration,
-maintained by Speko.
+Tested with Pipecat 1.6.x. Requires `pipecat-ai>=1.6.0,<1.7` and Python 3.11-3.13.
+Speko is not affiliated with Pipecat; this community integration is maintained
+by Speko.
 
 ## Install
 
-```
+```bash
 pip install pipecat-speko
 ```
 
-## Use
+The runnable WebRTC example needs Pipecat's transport, VAD, and runner
+dependencies:
 
-Two imports and two constructors change. The `Pipeline([...])` list does not.
-
-```python
-from pipecat_speko import SpekoPolicy, SpekoSTTService, SpekoTTSService
-
-policy = SpekoPolicy(language="es-MX", optimize_for="latency")
-
-stt = SpekoSTTService(api_key=os.environ["SPEKO_API_KEY"], policy=policy)
-tts = SpekoTTSService(
-    api_key=os.environ["SPEKO_API_KEY"],
-    policy=policy,
-    settings=SpekoTTSService.Settings(voice="..."),
-)
-
-pipeline = Pipeline([
-    transport.input(), stt, user_aggregator, llm, tts,
-    transport.output(), assistant_aggregator,
-])
-```
-
-`examples/foundational.py` is a complete voice agent in one file. It needs a
-VAD, a WebRTC transport, an LLM and Pipecat's dev runner, none of which the
-library itself depends on, so they live in an extra:
-
-```
+```bash
 pip install "pipecat-speko[examples]"
 export SPEKO_API_KEY=...
-export OPENAI_API_KEY=...
-python examples/foundational.py --transport webrtc
+pipecat-speko-foundational --transport webrtc
 ```
 
-`--transport daily` additionally needs `pip install "pipecat-ai[daily]"`; the
-example imports it only on that path.
+The example is part of the installed wheel, so the command works outside a
+source checkout. The equivalent module form is
+`python -m pipecat_speko.examples.foundational --transport webrtc`. From a
+source checkout, `python examples/foundational.py --transport webrtc` remains
+available as a thin wrapper around the same packaged implementation.
 
-## What each service is
+The Daily transport is loaded only when requested. To use it, also install
+`pipecat-ai[daily]>=1.6.0,<1.7` and run with `--transport daily`.
 
-| Service | Base class | Method | Frames it produces |
-| --- | --- | --- | --- |
-| `SpekoSTTService` | `WebsocketSTTService` | `async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame \| None, None]` | Yields `None`; pushes `InterimTranscriptionFrame` then `TranscriptionFrame` from the receive loop |
-| `SpekoTTSService` | `TTSService` | `async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame \| None, None]` | `TTSAudioRawFrame` per chunk, bracketed by `TTSStartedFrame` and `TTSStoppedFrame` from the base class |
-| `SpekoLLMService` (experimental, see below) | `LLMService` | `async def _process_context(self, context: LLMContext)` | `LLMFullResponseStartFrame`, then `LLMTextFrame` per token, then `LLMFullResponseEndFrame` |
+## Use the policy already configured on the key where supported
 
-Speech-to-text runs over the gateway's streaming websocket
-(`/v1/transcribe/stream`), so transcripts arrive asynchronously and `run_stt`
-yields `None` - the same shape the first-party streaming services use.
-
-Synthesis is HTTP (`POST /v1/synthesize`), because that is what the gateway
-serves: chunked raw PCM, signed 16-bit, mono, with the chosen provider on the
-response headers. `SpekoHttpTTSService` is an alias, for the Pipecat naming
-convention. There is no websocket text-to-speech endpoint to wrap.
-
-### SpekoLLMService is experimental and unsupported
-
-`SpekoLLMService` ships in the package but is **not part of the supported
-surface in this release**, and constructing it against the default base URL
-raises `NotImplementedError` rather than failing on the first inference.
-
-It speaks the OpenAI chat-completions streaming format. `api.speko.dev` does
-not serve that surface: the gateway's LLM route is `POST /v1/complete`, and the
-live endpoints are `/v1/transcribe`, `/v1/transcribe/stream`, `/v1/synthesize`,
-`/v1/voices` and `/v1/routing/preview`. Pointing `base_url` at an
-OpenAI-compatible endpoint you control is supported and is what the tests do.
-
-Use Speko for the speech stages and whatever LLM you already run. The example
-does exactly that.
-
-## The `policy=` kwarg
-
-`SpekoPolicy` is one object for both halves of a routing decision: the intent
-(language, region, objective) and the per-stage provider allowlist. The same
-kwarg exists on the LiveKit plugin and means the same thing.
+This is the normal path for LLM and TTS. The API key carries the routing policy
+selected in the Speko console, so the plugin sends no request overrides. The
+current streaming STT endpoint is the fixed-Deepgram exception documented
+below and cannot inherit key-stored selection constraints:
 
 ```python
-SpekoPolicy(
-    language="es-MX",          # BCP-47, validated in the constructor
-    region="global",
-    optimize_for="latency",    # balanced | accuracy | latency | cost
-    tts=["cartesia"],          # per-stage allowlist; one entry pins it
+import os
+
+from pipecat_speko import SpekoLLMService, SpekoSTTService, SpekoTTSService
+
+api_key = os.environ["SPEKO_API_KEY"]
+
+stt = SpekoSTTService(api_key=api_key)
+llm = SpekoLLMService(api_key=api_key)
+tts = SpekoTTSService(api_key=api_key)
+```
+
+The production API base is `https://api.speko.ai/v1`. For compatibility with
+0.1 deployments, an explicit base or `SPEKO_BASE_URL` may be either a legacy
+root such as `http://127.0.0.1:8000` or a versioned base such as
+`http://127.0.0.1:8000/v1`; the plugin appends exactly one final `/v1` segment.
+Path prefixes are preserved, so `/proxy` becomes `/proxy/v1`, while `/v1beta`
+becomes `/v1beta/v1` rather than being mistaken for the v1 API.
+
+## Request overrides
+
+`SpekoPolicy` represents request headers that override the key policy. Every
+field is optional; unset fields continue to come from the key:
+
+```python
+from pipecat_speko import SpekoPolicy, SpekoTTSService
+
+tts = SpekoTTSService(
+    api_key=api_key,
+    policy=SpekoPolicy(
+        objective="latency",
+        language="es-MX",
+        allow=["cartesia:sonic-3.5", "inworld"],
+        max_price=40.0,
+    ),
 )
 ```
 
-Each service narrows the allowlist to its own stage, so a `tts=[...]` pin on a
-shared policy does not travel on a transcription request. A plain dict works
-too - `policy={"language": "es-MX", "optimizeFor": "latency"}` - so a policy can
-come straight out of config.
+The mapping is exact:
 
-The allowlist is the only pin transcription has. `SpekoTTSService.Settings`
-takes a `model=`, but the gateway's transcribe stream carries no model field,
-so `SpekoSTTService.Settings(model=...)` is ignored and logs a warning. Use
-`SpekoPolicy(stt=[...])`.
+| Python field | HTTP header | Accepted value |
+| --- | --- | --- |
+| `objective` | `X-Speko-Objective` | `latency`, `cost`, `quality`, `balanced` |
+| `language` | `X-Speko-Language` | BCP-47, at most 35 ASCII letters, digits, or hyphens |
+| `allow` | `X-Speko-Allow` | `provider` or `provider:model`, comma-separated |
+| `deny` | `X-Speko-Deny` | `provider` or `provider:model`, comma-separated |
+| `max_price` | `X-Speko-Max-Price` | finite, non-negative; STT USD/minute, LLM USD/1M tokens, TTS USD/1M characters |
 
-Language tags and objectives are validated where you build the policy, not on
-the wire. A typo becomes a `ValueError` at process start instead of a 400 on
-turn one of a live call.
+Those headers apply only where the endpoint's selector honors them. The
+current streaming STT endpoint is a fixed Deepgram route and therefore has the
+stricter behavior documented under "Streaming STT routing status" below.
 
-## The zero-audio gap, and the first-byte deadline
+There are no `X-Speko-Intent` or `X-Speko-Constraints` JSON headers and no
+`intent` or `constraints` body fields. Use only an ID that
+`GET https://api.speko.ai/v1/models` returns with `routable: true`; published
+rows marked `routable: false` can be neither selected nor pinned.
 
-Pipecat failover is driven by `ErrorFrame` alone. A provider that accepts a
-request and then returns nothing produces no `ErrorFrame`, so
-`ServiceSwitcherStrategyFailover` never fires. Pipecat issue #5026 is the
-production record of exactly that: a websocket text-to-speech service completed
-every context with zero audio, and the configured healthy fallback sat unused
-through nine of nine calls while the caller heard silence. The merged remedy,
-PR #5106, is a timeout rather than detection - `pause_watchdog_timeout_s`
-defaults to 3.0 seconds, arms only when `pause_frame_processing=True`, and
-force-resumes after the silence has already been heard.
+Provider display names in `allow` and `deny` may contain spaces. Commas,
+control characters, non-ASCII bytes, and malformed `provider:model` values are
+rejected before an HTTP request is made.
 
-`SpekoTTSService` watches its own clock instead.
+## Upgrading from 0.1.1
 
-- **`first_byte_timeout_s`, default 1.5 seconds.** The budget covers connect,
-  headers and the first audio byte. If it elapses, the request is aborted and a
-  non-fatal `ErrorFrame` is yielded.
-- **Zero-audio completion is also an error.** A clean 200 whose body ends with
-  no audio bytes yields an `ErrorFrame` too. This is the case the pause watchdog
-  cannot catch, because the context does complete.
-- **So is audio that resamples to nothing.** If bytes arrived but no audio frame
-  reached the pipeline, that is the same outage from the caller's seat, and it
-  gets the same `ErrorFrame`. It is reachable: Pipecat's stream resampler holds
-  its warm-up samples back, so a very short utterance delivered in one chunk at
-  a rate that does not match the pipeline produces no frames at all.
-- **The frame is switchable.** It is non-fatal and carries `processor=self`,
-  which is what `ServiceSwitcher.push_frame` checks before it calls
-  `handle_error`. The turn then closes normally rather than hanging.
-- **No false positives.** A slow-but-alive upstream that delivers its first byte
-  inside the budget streams normally; the deadline applies to the first byte
-  only, never to the rest of the stream.
-- **`first_byte_timeout_s=None`** disables it and restores stock behaviour. The
-  test suite keeps a case for this, and it shows what you lose: a silent
-  upstream then produces neither audio nor an error.
+The 0.1.1 constructor order and public compatibility fields remain available:
+`language`, `region`, `optimize_for`, `stt`, `llm`, `tts`, `s2s`, and
+`extra_intent`. Mapping input also accepts `optimizeFor` and
+`allowedProviders`. The legacy `intent()` and `constraints()` methods keep
+their prior shapes. Deprecated fields warn instead of failing construction;
+`optimize_for="accuracy"` maps to the current `quality` objective, and the LLM
+and TTS services translate their matching legacy stage allowlists to
+`X-Speko-Allow`. Streaming STT accepts both the current `policy.allow` and
+legacy `policy.stt` fields for construction compatibility, but warns once and
+omits them because its current Router endpoint does not honor provider
+allowlists. It likewise warns and omits a routing objective. A nonempty STT
+deny list or any STT maximum price is rejected at construction because silently
+ignoring either hard constraint would be unsafe.
 
-1.5 seconds is deliberately shorter than Pipecat's 3.0. Anything longer is
-audible dead air.
+The current Router header contract has no honest equivalent for a custom
+`region` or arbitrary `extra_intent`. Those values are therefore preserved
+only in `intent()` and are not silently put on the current wire. This package
+does not provide an S2S service, although the legacy `s2s` constraint remains
+serializable.
 
-`SpekoLLMService` has the same guard as `first_token_timeout_s`, defaulted to
-`None` (off) because a slow first token is more often a long prompt than a dead
-provider. Set it if you would rather fail over.
+`SpekoPolicy().language` still compares equal to `"en"` for source
+compatibility, but the implicit default sends no language override. That leaves
+the key policy in control for LLM and TTS; fixed-route streaming STT does not
+read it. `SpekoPolicy(language="en")` is explicit and sends English. Services
+use `language_override` when deciding whether a language belongs on the current
+wire. `asdict()` and JSON policy mappings include the appended
+`language_explicit` boolean so this distinction survives persisted
+configuration round trips. Historical 0.1 pickles have no explicitness bit;
+when loaded, their stored language is treated as explicit, preserving the wire
+behavior of the version that created them.
 
-## Interruption
+`RouteInfo` also retains its 0.1.1 positional order:
+`provider`, `model`, `failover_count`, `first_byte_ms`, and `scores_run_id`.
+The current `route` and `reason` fields are appended. Both current `X-Route`
+metadata and legacy `X-Speko-Provider` / `X-Speko-Model` headers are parsed;
+0.1.1 pickles populate the appended fields when they are loaded.
 
-`InterruptionFrame` is a `SystemFrame`, so it bypasses the queues. The base
-class clears text aggregation, stops the audio-context task and drops queued
-audio. `SpekoTTSService` adds one thing: it closes the in-flight HTTP response
-immediately, so the upstream stops generating audio nobody will hear. Without
-that, a barge-in still pays for the rest of the utterance and holds the
-connection while it drains.
+The STT `keywords` and `prompt` settings and
+`send_flush_on_speech_end` argument remain accepted for construction
+compatibility. The current streaming Router exposes none of those controls,
+so non-default use emits a one-time `DeprecationWarning` and is ignored.
 
-`run_tts` never swallows `CancelledError` - the base class needs the
-cancellation to unwind the turn - and the response is closed in a `finally`, so
-a cancelled or failed synthesis cannot leak a socket.
+## Streaming STT routing status
 
-## Shutdown, and the last thing the user said
+The plugin keeps request policy and provider configuration separate. During
+the WebSocket upgrade it sends `Authorization`, `User-Agent`, and only an
+explicit `X-Speko-Language` policy override. A current `policy.allow` or legacy
+`policy.stt` allowlist produces one shared warning; a current or legacy routing
+objective and `settings.model` each produce their own one-time warning. All are
+omitted rather than pretending to influence the fixed route. A nonempty
+`policy.deny` or any `policy.max_price`, including zero, raises `ValueError`
+while the service is constructed, before a WebSocket can open or audio can be
+sent. The endpoint cannot enforce either hard constraint, so continuing would
+be a policy violation.
 
-The gateway finalizes a transcription stream in reply to `{"type": "end"}`, not
-before it. Measured against `api.speko.dev`: the final transcript lands 209ms
-after the end frame (median of 14 sessions; 206-295ms across three providers).
-Sending `end` and closing the socket in the same breath therefore drops the
-last turn of every clean shutdown - which is what 0.1.0 did.
+`policy.language` is also sent as the config-frame `language` only when it was
+explicitly set. `settings.language` is the provider-facing
+`sttOptions.language` and takes precedence for recognition. With no policy or
+settings override, the adapter sends neither a routing header nor a language
+config, so it does not invent an English preference. A runtime
+settings-language change reconnects at a safe turn boundary, and transcripts
+remain labelled with the language negotiated by their own socket while that
+reconnect is deferred.
 
-`SpekoSTTService.stop()` waits for the gateway to finish the stream, bounded by
-`final_transcript_timeout_s` (default 2.0 seconds). It is a ceiling, not a
-cost: the wait ends the instant the gateway acknowledges, so the usual price is
-about 210ms and only a gateway that never answers pays the full bound. The
-bound is 2.0 rather than 0.3 because finalization latency belongs to the
-upstream provider and Speko routes across providers - the same audio finalized
-in 26ms on one and 295ms on another.
+There is one current Router limitation outside this package. The checked-in
+`/v1/transcribe/stream` implementation does not use the API key policy or
+`X-Speko-*` headers to select an STT provider: it selects Deepgram directly,
+and an omitted config language defaults to English. Explicit config or
+`sttOptions.language` still reaches that provider. Until the Router endpoint
+uses the normal key-policy selector, zero-config streaming STT cannot inherit
+key-stored provider or language policy end to end. The adapter can reject only
+hard constraints passed through its explicit `policy=` argument; it cannot
+inspect a deny list or price ceiling stored on the API key, so do not rely on
+key-stored STT selection constraints with this endpoint yet.
 
-`final_transcript_timeout_s=None` skips the wait. `cancel()` never waits: a
-cancellation is owed nothing, so the socket closes on the spot.
+Authenticated WebSocket redirects are accepted only when they keep the same
+scheme, host, and effective port. A cross-origin redirect is rejected before
+the credentials or Speko policy headers can be forwarded.
 
-## Metrics
+## TTS settings compatibility
 
-Every service returns `True` from `can_generate_metrics()`. Turn metrics on with:
+`SpekoTTSService.Settings(instructions=...)` remains supported and forwards
+`instructions` to `/v1/synthesize`. The 0.1 `spoken_form` setting remains
+accepted so existing constructors do not break, but the v1 Router has no
+spoken-form normalizer. The plugin therefore omits it from the wire and emits
+one `DeprecationWarning` per service instance when it is set. Normalize text in
+the application before synthesis if that behavior is required.
+
+A bare `Content-Type: audio/pcm` response follows the Router's 24 kHz raw-PCM
+contract. The plugin treats it as 24 kHz and resamples it to the pipeline rate,
+including 8 kHz and 16 kHz pipelines. Resampler state is isolated per response
+so adjacent providers may use different native rates, and the buffered filter
+tail is flushed at EOF so short utterances are not truncated. A declared
+`rate` parameter takes precedence and must be an ASCII integer from 8000 to
+48000 Hz. A successful response with another media type, malformed metadata,
+or an out-of-range rate becomes a non-fatal `ErrorFrame`; arbitrary response
+bytes are never relabeled as audio.
+
+## Route telemetry
+
+HTTP services expose the most recent response as `service.route`:
 
 ```python
-PipelineParams(enable_metrics=True, enable_usage_metrics=True)
+tts.route.route           # "Cartesia/sonic-3.5"
+tts.route.reason          # "latency:score=0.873;lang=en(measured);model-pin=none"
+tts.route.failover_count  # 0
+tts.route.first_byte_ms   # 184
 ```
 
-- **Text-to-speech** reports TTFB stopped on the first audio byte off the
-  socket, rather than when the frame reaches the audio context, so the number is
-  the upstream's and not the queue's. Usage metrics are reported per synthesis.
-- **The LLM** reports TTFB stopped on the first streamed token, processing time
-  around the whole completion, and token usage from the stream's usage event.
-- **Speech-to-text** reports TTFB the way Pipecat defines it for the modality:
-  from the end of user speech to the final transcript, handled by the base class.
+These values come from `X-Route`, `X-Route-Reason`,
+`X-Speko-Failover-Count`, and `X-Speko-First-Byte-Ms`. They are logged at
+debug level for every response. `SpekoSTTService.route` exposes websocket
+handshake telemetry and `provider` remains available for Pipecat attribution.
+The current streaming-STT upgrade reports only `X-Route`; successful HTTP
+responses generally report the complete set. Ambiguous duplicate telemetry
+headers are ignored rather than allowed to abort an otherwise usable route.
 
-Per-request attribution survives routing. `SpekoTTSService.route` exposes the
-provider, model, failover count, gateway-measured first-byte milliseconds and
-benchmark snapshot id from the `X-Speko-*` response headers, and
-`SpekoSTTService.provider` exposes the provider the gateway selected.
+`X-Route` uses the display-cased `Provider/model` form. The colon-separated
+`provider:model` form is an input for allow and deny constraints, not the
+response-header format. `first_byte_ms` is elapsed time observed by the router
+at that adapter's response boundary. Direct streamed successes include the
+first upstream body frame; buffered or translated paths can include the
+completed upstream operation. Do not compare it as one uniform cross-adapter
+latency metric.
 
-## Turn taking
+## First-byte protection and interruption
 
-Smart Turn is fed by transport audio, not by speech-to-text, so this service
-cannot break it. It can make a turn look slow: the stop strategy reads
-`ttfs_p99_latency` off `STTMetadataFrame` as its post-prediction wait budget,
-and a service that declares nothing inherits Pipecat's 1.0 second default.
+`SpekoTTSService` defaults `first_byte_timeout_s` to 1.5 seconds. The deadline
+continues through response headers, content handling, alignment, resampling,
+and buffering until the first playable Pipecat audio frame exists. A request
+that connects but produces no playable audio becomes a non-fatal `ErrorFrame`,
+which allows Pipecat's service switcher to act instead of leaving the call
+silent. `inter_chunk_timeout_s` independently defaults to 1.5 seconds and
+applies after audio already queued for playback has been exhausted, so a large
+healthy PCM frame does not create a false mid-utterance failover. Set either
+value to `None` only when that specific wait may be unbounded. The plugin owns
+these clocks even when a caller injects an aiohttp session: session trace
+callbacks are not allowed to extend the upstream deadline.
 
-`SpekoSTTService` declares nothing on purpose. Speko routes across providers, so
-one figure would be a guess, and this package does not ship guessed numbers.
-Measure your own policy and pass it:
+`SpekoLLMService` offers the parallel `first_token_timeout_s` guard. Its clock
+starts before the HTTP request and response headers, then continues through
+comments, role deltas, usage metadata, and whitespace until the first usable
+text or tool-call fragment. It is off by default to match stock Pipecat
+behavior. A completed 200 response with no usable text or tool call is still a
+non-fatal `ErrorFrame`, even when the deadline is disabled. Once output starts,
+a sliding `stream_idle_timeout_s` defaults to 30 seconds; every completion also
+has a 300-second absolute upstream-receive budget in `completion_timeout_s`.
+These clocks cover gateway reads plus SSE decoding and protocol validation.
+They pause during downstream frame delivery, metrics, tool-delta handling, and
+function handlers, and end at a clean `[DONE]` marker. A slow drip, metadata
+flood, or truncated connection therefore cannot keep a turn alive or
+masquerade as success without mislabeling slow downstream work as an upstream
+timeout.
 
-```python
-SpekoSTTService(api_key=..., ttfs_p99_latency=0.42)
-```
+Developer-role messages are preserved only for an explicit `openai:` model
+pin. They are copied and converted to user messages for `auto`, unqualified
+model IDs, provider aliases, and unknown IDs because those routes may reach a
+provider that rejects the newer role. The caller's reusable `LLMContext` is not
+mutated.
+OpenAI refusal deltas are meaningful assistant output, stop the first-token
+clock, and are emitted as normal text frames. `run_inference()` uses the same
+request conversion and route telemetry with Pipecat's non-streaming inference
+contract, with an incremental 1 MiB response limit.
 
-## Latency
+Tool calls without upstream IDs receive unique local IDs so Pipecat can
+correlate progress and result frames. Malformed names, indices, or JSON
+arguments, including duplicate explicit IDs, fail atomically as non-fatal
+errors; no partial tool-call batch is dispatched. Text, refusals, and tool
+fragments that share one SSE event are all retained. SSE lines, call counts,
+tool fragments, identifiers, names, arguments, and aggregate tool data are
+bounded. Non-streaming success bodies are limited to 1 MiB. Non-200 response
+details are limited to 500 bytes and a finite wait, even when the first-token
+deadline is disabled.
 
-A service is one `FrameProcessor` in the chain: one queue hop and a task wakeup
-per frame, sub-millisecond, and removable with `enable_direct_mode`. What
-remains is the network leg to the gateway, and it is additive to
-time-to-first-byte. This package forwards the first byte as it arrives, with no
-buffering, re-chunking or re-encode, which is the only part it controls.
+Text and refusal deltas are emitted immediately with their original frame
+granularity. Tool calls alone remain buffered and are validated and dispatched
+only after a clean `[DONE]`. A late top-level or choice error therefore cannot
+retract text already delivered, but it prevents every buffered tool from
+running and emits an error. An error or safety signal in the same SSE event is
+validated before that event's text is emitted. Terminal `content_filter`
+results are fatal; other malformed or provider-error envelopes remain
+recoverable.
 
-Speko publishes no overhead figure, because no measured wrapper benchmark
-exists. Measure it against a direct-provider service in your own deployment
-before you rely on a number.
+LLM completion and TTS synthesis requests do not follow HTTP redirects. This
+keeps the Speko API key, routing policy, session headers, and user content on
+the configured origin and makes a 3xx a visible request error instead of
+silently changing the upstream endpoint.
+
+On barge-in, the TTS service closes the in-flight response rather than draining
+audio nobody will hear. The first-output deadline ends at the first playable
+frame, after which the independent inter-chunk deadline protects the rest of
+the utterance.
+
+## Shutdown and the final transcript
+
+The gateway finalizes a transcription stream in reply to `{"type":"end"}`.
+Version 0.1.0 sent `end` and closed the socket immediately, which could drop the
+last thing the user said.
+
+`SpekoSTTService.stop()` gives the whole graceful shutdown one
+`final_transcript_timeout_s` deadline (default 2.0 seconds): sending `end`,
+receiving the final gateway response, and closing the websocket all share that
+single wall clock. The bound is a ceiling, not a fixed delay; shutdown continues
+as soon as the gateway acknowledges the end. Set
+`final_transcript_timeout_s=None` to skip the final-response wait while keeping
+a short local close bound. `cancel()` aborts immediately without waiting on the
+peer.
+
+Pipecat's optional silence keepalive is deliberately disabled for this service,
+with a warning if `keepalive_timeout` is set. The stream has no out-of-band
+keepalive frame: every binary byte after its one WAV header is caller audio, so
+injecting silence would alter the transcription input. Audio that arrives
+during an automatic receive-loop reconnect is buffered and replayed in order
+before new live audio can overtake it. If reconnection fails, the adapter emits
+an error that identifies the buffered audio it could not send.
+
+## Framework shape
+
+| Service | Pipecat base | Router endpoint |
+| --- | --- | --- |
+| `SpekoSTTService` | `WebsocketSTTService` | `wss://api.speko.ai/v1/transcribe/stream` |
+| `SpekoLLMService` | `LLMService` | `POST /v1/chat/completions` |
+| `SpekoTTSService` | `TTSService` | `POST /v1/synthesize` |
+
+`SpekoHttpTTSService` is an alias for `SpekoTTSService`.
 
 ## Development
 
-```
+```bash
 pip install -e ".[dev]"
-pytest
+python -m pytest
 ```
 
-The tests run against a local mock gateway (`tests/mock_gateway.py`) that
-implements the real wire protocol and can be told to fail the way production
-does: a socket that accepts a request and says nothing, a 200 with an empty
-body, a slow first byte, a mid-utterance barge-in. Services are driven through
-Pipecat's own `run_test` harness, so the frames asserted on are the frames a
-real pipeline would see.
+The test suite uses a local mock router and has a bounded timeout so a broken
+stream teardown fails instead of hanging CI. Pull requests and branch pushes
+build the sdist first and the wheel from that sdist, then clean-install and test
+both artifacts on Python 3.11, 3.12, and 3.13 against Pipecat 1.6.0 and the
+latest compatible 1.6.x release. The minor-specific upper bound is deliberate:
+the package uses Pipecat 1.6 private compatibility hooks and does not claim a
+future minor before testing it. The build backend is locked to Hatchling 1.31.0.
+Two isolated builds use the tested commit timestamp as `SOURCE_DATE_EPOCH` and
+must produce byte-identical wheel and sdist files before either artifact can
+reach the compatibility matrix or PyPI job. Strict metadata validation installs
+Twine and its full transitive graph from the locked, hash-checked requirements,
+runs only against disposable artifact copies, and verifies the candidate
+artifact hashes before and after the check.
 
 ## Licence
 
