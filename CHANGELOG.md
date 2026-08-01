@@ -68,6 +68,9 @@ All notable changes to `pipecat-speko` are recorded here.
   aliased, unqualified, or unknown routes. Emit refusal-only streams as
   meaningful text and implement Pipecat's non-streaming `run_inference()`
   contract without mutating persistent settings or caller contexts.
+- Keep the documented one-argument `build_completion_params(context)` override
+  hook compatible during non-streaming inference, without retrying or masking a
+  `TypeError` raised inside an application override.
 - Stream LLM text and refusal deltas immediately while buffering only tool calls
   until a clean stream terminus. Retain mixed fields from the same event; late
   top-level or choice errors preserve already-emitted text but prevent all tool
@@ -90,6 +93,8 @@ All notable changes to `pipecat-speko` are recorded here.
   `/v1/synthesize`, while deprecated `spoken_form` remains accepted but is
   ignored with a one-time `DeprecationWarning` because the v1 Router does not
   expose spoken-form normalization.
+- Preserve unknown subclass fields when restoring `RouteInfo` and `SpekoPolicy`
+  pickles while still migrating their explicit base state.
 - Bound non-200 TTS error reads and interpret bare `audio/pcm` as the Router's
   24 kHz PCM contract. Use independent resampler state per routed response and
   flush its EOF tail before completing the utterance.
