@@ -1384,6 +1384,7 @@ class SpekoLLMService(LLMService[OpenAILLMAdapter]):
         tool_calls: dict[int, _ToolCallBuffer] = {}
         tool_output_bytes = 0
         tool_fragment_count = 0
+        first_tool_output_received_at: float | None = None
         response = await self._post_completion(
             self._session,
             body,
@@ -1482,11 +1483,18 @@ class SpekoLLMService(LLMService[OpenAILLMAdapter]):
                                 tool_fragment_count,
                             )
                         )
-                        # Tool fragments are output only after the bounded
-                        # structural validator accepts them. Text/refusal from
-                        # a mixed event may already have reported the sample.
-                        if self._event_has_output(event):
-                            await report_ttfb_once(output_received_at)
+                        # Preserve the arrival time of the first meaningful
+                        # tool fragment, but do not publish a latency sample
+                        # yet. A tool call is usable only after every fragment
+                        # validates, the stream reaches clean [DONE], and the
+                        # complete name and JSON arguments can be dispatched.
+                        # Text/refusal from a mixed event remains live and may
+                        # already have reported the sample above.
+                        if (
+                            first_tool_output_received_at is None
+                            and self._event_has_output(event)
+                        ):
+                            first_tool_output_received_at = output_received_at
 
                 usage = event.get("usage")
                 if isinstance(usage, Mapping):
@@ -1500,9 +1508,14 @@ class SpekoLLMService(LLMService[OpenAILLMAdapter]):
 
         calls = self._build_function_calls(context, tool_calls) if tool_calls else []
         if calls:
-            # Upstream liveness is complete at clean DONE. Pipecat owns the
-            # lifecycle and cancellation policy for local function handlers.
+            # Upstream liveness is complete at clean DONE. For user-visible
+            # calls, Pipecat synchronously broadcasts the validated
+            # FunctionCallsStartedFrame before it schedules local handlers and
+            # returns here. That publication is the tool-output commit point;
+            # handler execution remains under Pipecat's cancellation policy.
             await self.run_function_calls(calls)
+            if first_tool_output_received_at is not None:
+                await report_ttfb_once(first_tool_output_received_at)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Run a completion for every `LLMContextFrame`, pass everything else on.

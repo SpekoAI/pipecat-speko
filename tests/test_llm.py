@@ -19,6 +19,7 @@ from pipecat.frames.frames import (
     ErrorFrame,
     FunctionCallInProgressFrame,
     FunctionCallResultFrame,
+    FunctionCallsStartedFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
@@ -424,6 +425,173 @@ async def test_ttfb_is_not_reported_without_usable_model_output(gateway):
 
     assert ttfb_measurements(received_down) == []
     assert any(isinstance(frame, ErrorFrame) for frame in received_up)
+
+
+@pytest.mark.parametrize(
+    ("behaviour", "expected_error"),
+    [
+        (
+            GatewayBehaviour(
+                llm_tool_call={
+                    "id": "call_bad_name",
+                    "name": "bad name!",
+                    "arguments": "{}",
+                }
+            ),
+            "invalid function name",
+        ),
+        (
+            GatewayBehaviour(
+                llm_tool_call={
+                    "id": "call_bad_json",
+                    "name": "get_weather",
+                    "arguments": "{",
+                }
+            ),
+            "invalid JSON arguments",
+        ),
+        (
+            GatewayBehaviour(
+                llm_sse_events=[
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_late_error",
+                                            "function": {
+                                                "name": "get_weather",
+                                                "arguments": "{}",
+                                            },
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "error": {
+                            "code": "provider_error",
+                            "message": "failed after tool output",
+                        }
+                    },
+                ]
+            ),
+            "error event",
+        ),
+        (
+            GatewayBehaviour(
+                llm_sse_events=[
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_without_done",
+                                            "function": {
+                                                "name": "get_weather",
+                                                "arguments": "{}",
+                                            },
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ],
+                llm_omit_done=True,
+            ),
+            "required [DONE] marker",
+        ),
+    ],
+)
+async def test_tool_ttfb_requires_a_clean_dispatchable_stream(
+    gateway, behaviour, expected_error
+):
+    """Invalid, late-error, and truncated tool streams never report TTFB."""
+    _ = behaviour
+    llm = build_llm(gateway)
+    called = False
+
+    async def handler(params):
+        nonlocal called
+        called = True
+        await params.result_callback({"ok": True})
+
+    llm.register_function(None, handler)
+    received_down, received_up = await run_test(
+        llm,
+        frames_to_send=[context_frame(), SleepFrame(0.2)],
+        expected_down_frames=None,
+        pipeline_params=PipelineParams(
+            enable_metrics=True,
+            send_initial_empty_metrics=False,
+        ),
+    )
+
+    assert called is False
+    assert ttfb_measurements(received_down) == []
+    errors = [frame for frame in received_up if isinstance(frame, ErrorFrame)]
+    assert len(errors) == 1
+    assert expected_error in errors[0].error
+
+
+@pytest.mark.parametrize(
+    "behaviour",
+    [
+        GatewayBehaviour(
+            llm_tool_call={
+                "id": "call_valid_metrics",
+                "name": "get_weather",
+                "arguments": '{"city":"SF"}',
+            },
+            llm_first_token_delay_s=0.02,
+        )
+    ],
+)
+async def test_valid_tool_only_stream_reports_ttfb_after_dispatch(gateway, behaviour):
+    """A clean, dispatchable tool-only stream reports its first-fragment TTFB."""
+    _ = behaviour
+    llm = build_llm(gateway)
+    called = False
+
+    async def handler(params):
+        nonlocal called
+        called = True
+        await params.result_callback({"ok": True})
+
+    llm.register_function("get_weather", handler)
+    received_down, received_up = await run_test(
+        llm,
+        frames_to_send=[context_frame(), SleepFrame(0.2)],
+        expected_down_frames=None,
+        pipeline_params=PipelineParams(
+            enable_metrics=True,
+            send_initial_empty_metrics=False,
+        ),
+    )
+
+    assert called is True
+    measurements = ttfb_measurements(received_down)
+    assert len(measurements) == 1
+    assert measurements[0].value > 0
+    tool_started_index = next(
+        index
+        for index, frame in enumerate(received_down)
+        if isinstance(frame, FunctionCallsStartedFrame)
+    )
+    ttfb_index = next(
+        index
+        for index, frame in enumerate(received_down)
+        if isinstance(frame, MetricsFrame)
+        and any(isinstance(datum, TTFBMetricsData) for datum in frame.data)
+    )
+    assert tool_started_index < ttfb_index
+    assert not any(isinstance(frame, ErrorFrame) for frame in received_up)
 
 
 @pytest.mark.parametrize(
