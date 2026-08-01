@@ -21,6 +21,12 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
+from .common import (
+    _dataclass_pickle_state_parts,
+    _pickle_state_parts,
+    _restore_pickle_state_parts,
+)
+
 __all__ = [
     "Objective",
     "OptimizeFor",
@@ -54,6 +60,23 @@ class _DefaultExtraIntent:
 
 _DEFAULT_LANGUAGE = _DefaultLanguage("en")
 _DEFAULT_EXTRA_INTENT = _DefaultExtraIntent()
+
+_POLICY_FIELDS = (
+    "language",
+    "region",
+    "optimize_for",
+    "stt",
+    "llm",
+    "tts",
+    "s2s",
+    "extra_intent",
+    "objective",
+    "allow",
+    "deny",
+    "max_price",
+    "language_explicit",
+)
+_LEGACY_POLICY_FIELDS = _POLICY_FIELDS[:8]
 
 
 def _legacy_list(value: Iterable[str] | None) -> tuple[str, ...] | None:
@@ -150,6 +173,18 @@ class SpekoPolicy:
     # newly supplied language, while the custom initializer accepts the field
     # when reconstructing an asdict()/JSON mapping.
     language_explicit: bool = field(default=False, init=False, repr=False)
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Keep future frozen-slotted subclasses on name-keyed pickle state."""
+        super().__init_subclass__(**kwargs)
+        if "__getstate__" not in cls.__dict__:
+            cls.__getstate__ = getattr(cls, "__getstate__")  # type: ignore[method-assign]
+        if "__setstate__" not in cls.__dict__:
+            cls.__setstate__ = getattr(cls, "__setstate__")  # type: ignore[method-assign]
+
+    def __getstate__(self) -> object:
+        """Return Python's name-keyed dictionary and slot state."""
+        return object.__getstate__(self)
 
     def __init__(
         self,
@@ -276,56 +311,92 @@ class SpekoPolicy:
         explicit current override rather than silently falling back to the API
         key policy.
         """
-        if not isinstance(state, dict):
+        if isinstance(state, list) and type(self) is SpekoPolicy:
             raise TypeError(
-                f"Unsupported SpekoPolicy pickle state: {type(state).__name__}."
+                "Unsupported SpekoPolicy positional pickle state on the base class."
             )
-        historical = "language_explicit" not in state
-        # Invoke the base initializer directly. ``self.__init__`` would
-        # dispatch to a subclass constructor whose required arguments are not
-        # part of SpekoPolicy's base migration contract.
-        SpekoPolicy.__init__(
+        if isinstance(state, list):
+            (
+                dictionary_state,
+                slot_state,
+                historical_positional,
+            ) = _dataclass_pickle_state_parts(
+                self,
+                state,
+                owner="SpekoPolicy",
+                base_type=SpekoPolicy,
+                current_base_fields=_POLICY_FIELDS,
+                legacy_base_fields=_LEGACY_POLICY_FIELDS,
+            )
+        else:
+            dictionary_state, slot_state = _pickle_state_parts(
+                state,
+                owner="SpekoPolicy",
+            )
+            historical_positional = False
+        _restore_pickle_state_parts(
             self,
-            language=state.get("language", _DEFAULT_LANGUAGE),
-            region=state.get("region", "global"),
-            optimize_for=state.get("optimize_for"),
-            stt=state.get("stt"),
-            llm=state.get("llm"),
-            tts=state.get("tts"),
-            s2s=state.get("s2s"),
-            extra_intent=state.get("extra_intent", _DEFAULT_EXTRA_INTENT),
-            objective=state.get("objective"),
-            allow=state.get("allow", ()),
-            deny=state.get("deny", ()),
-            max_price=state.get("max_price"),
-            language_explicit=(
-                True if historical else state.get("language_explicit", False)
-            ),
+            dictionary_state,
+            slot_state,
+            owner="SpekoPolicy",
         )
 
-        # Subclasses inherit this migration hook, so their fields arrive in
-        # the same state mapping as the base policy fields. Reapply every
-        # unknown value after the validated base initializer has completed;
-        # dropping them would make an otherwise successful pickle round-trip
-        # lossy for downstream policy subclasses.
-        base_fields = {
+        def value(name: str, default: Any = None) -> Any:
+            return slot_state.get(name, dictionary_state.get(name, default))
+
+        complete_current_state = all(
+            name in slot_state or name in dictionary_state
+            for name in _POLICY_FIELDS[8:]
+        )
+        historical = historical_positional or not complete_current_state
+        language = value("language", _DEFAULT_LANGUAGE)
+        language_explicit = (
+            True
+            if historical
+            else value("language_explicit", False)
+        )
+        if language_explicit is not None and not isinstance(language_explicit, bool):
+            raise TypeError("SpekoPolicy(language_explicit=...) must be a boolean.")
+        explicit = (
+            not isinstance(language, _DefaultLanguage)
+            if language_explicit is None
+            else language_explicit
+        )
+        if not explicit and str(language) != "en":
+            raise ValueError(
+                "SpekoPolicy(language_explicit=False) is valid only for the "
+                "implicit English default."
+            )
+
+        # Restore raw base and subclass fields before validation. Calling the
+        # public initializer here would dynamically dispatch a subclass
+        # ``__post_init__`` while its required slots were still absent.
+        object.__setattr__(
+            self,
             "language",
-            "region",
-            "optimize_for",
-            "stt",
-            "llm",
-            "tts",
-            "s2s",
+            str(language) if explicit else _DEFAULT_LANGUAGE,
+        )
+        object.__setattr__(self, "language_explicit", explicit)
+        object.__setattr__(self, "region", value("region", "global"))
+        object.__setattr__(self, "optimize_for", value("optimize_for"))
+        object.__setattr__(self, "stt", value("stt"))
+        object.__setattr__(self, "llm", value("llm"))
+        object.__setattr__(self, "tts", value("tts"))
+        object.__setattr__(self, "s2s", value("s2s"))
+        object.__setattr__(
+            self,
             "extra_intent",
-            "objective",
-            "allow",
-            "deny",
-            "max_price",
-            "language_explicit",
-        }
-        for name, value in state.items():
-            if name not in base_fields:
-                object.__setattr__(self, name, value)
+            value("extra_intent", {}),
+        )
+        object.__setattr__(self, "objective", value("objective"))
+        object.__setattr__(self, "allow", value("allow", ()))
+        object.__setattr__(self, "deny", value("deny", ()))
+        object.__setattr__(self, "max_price", value("max_price"))
+
+        # The complete subclass state is already restored. Validate only the
+        # base invariants so unpickling does not add application post-init side
+        # effects that the released default pickle behavior never invoked.
+        SpekoPolicy.__post_init__(self)
 
     def _comparison_key(self) -> tuple[Any, ...]:
         """Dataclass values plus the wire-significant language explicitness."""

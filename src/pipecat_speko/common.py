@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -44,6 +44,141 @@ class _DefaultRoute(str):
 
 
 _DEFAULT_ROUTE = _DefaultRoute("unknown/unknown")
+
+
+def _pickle_state_parts(
+    state: object,
+    *,
+    owner: str,
+) -> tuple[dict[Any, Any], dict[str, Any]]:
+    """Normalize the two state shapes produced for regular Python objects.
+
+    Objects with only ``__dict__`` state are restored from a dictionary. A
+    subclass that adds nonempty ``__slots__`` receives the standard
+    ``(dict_state, slot_state)`` pair instead. Keep accepting the former custom
+    state while rejecting malformed or ambiguous pairs before mutating the
+    destination object. The channels stay separate because Python restores the
+    instance dictionary first and slots second, so a valid repeated name has a
+    shadow dictionary entry while the slot remains the effective attribute.
+    """
+    if isinstance(state, dict):
+        dictionary_state = state
+        slot_state: dict[Any, Any] = {}
+    elif isinstance(state, tuple) and len(state) == 2:
+        dictionary_state, slot_state = state
+        if dictionary_state is None:
+            dictionary_state = {}
+        if not isinstance(dictionary_state, dict) or not isinstance(slot_state, dict):
+            raise TypeError(
+                f"Unsupported {owner} pickle state: expected a dictionary or "
+                "a (dict | None, dict) pair."
+            )
+    else:
+        raise TypeError(
+            f"Unsupported {owner} pickle state: expected a dictionary or "
+            "a (dict | None, dict) pair."
+        )
+
+    if any(not isinstance(name, str) for name in slot_state):
+        raise TypeError(
+            f"Unsupported {owner} pickle state: slot names must be strings."
+        )
+    return dictionary_state, slot_state
+
+
+def _dataclass_pickle_state_parts(
+    instance: object,
+    state: list[Any],
+    *,
+    owner: str,
+    base_type: type,
+    current_base_fields: tuple[str, ...],
+    legacy_base_fields: tuple[str, ...],
+) -> tuple[dict[Any, Any], dict[str, Any], bool]:
+    """Migrate frozen-slotted dataclass state emitted before name-keyed state.
+
+    Python's frozen ``dataclass(slots=True)`` helper serializes a positional
+    list. Appending fields to a base dataclass then shifts every downstream
+    value on load. Only the two known base schemas are accepted here; future
+    subclasses use the explicit name-keyed state methods injected below.
+    """
+    field_names = tuple(item.name for item in fields(instance))
+    if field_names[: len(current_base_fields)] != current_base_fields:
+        raise TypeError(
+            f"Unsupported {owner} positional pickle state: unexpected dataclass fields."
+        )
+    try:
+        base_index = type(instance).__mro__.index(base_type)
+    except ValueError as error:
+        raise TypeError(
+            f"Unsupported {owner} positional pickle state: invalid base class."
+        ) from error
+
+    # Rebuild the released subclass tail from downstream declarations rather
+    # than from current field positions. A 0.1 subclass could already define
+    # a name later appended to the base class. Dataclasses move that override
+    # into the base field's position today, but the historical payload kept it
+    # after every 0.1 base field and in declaration order.
+    current_field_set = set(field_names)
+    legacy_subclass_fields: list[str] = []
+    for subclass in reversed(type(instance).__mro__[:base_index]):
+        annotations = subclass.__dict__.get("__annotations__", {})
+        for name in annotations:
+            if (
+                name in current_field_set
+                and name not in legacy_base_fields
+                and name not in legacy_subclass_fields
+            ):
+                legacy_subclass_fields.append(name)
+
+    legacy_names = legacy_base_fields + tuple(legacy_subclass_fields)
+    if len(state) == len(legacy_names):
+        # The positional current schema existed only on the unreleased 0.2
+        # branch. Prefer the public 0.1 layout whenever lengths are ambiguous.
+        names = legacy_names
+        historical = True
+    elif len(state) == len(field_names):
+        names = field_names
+        historical = False
+    else:
+        raise TypeError(
+            f"Unsupported {owner} positional pickle state: got {len(state)} "
+            f"values for {len(legacy_subclass_fields)} legacy subclass fields."
+        )
+    return {}, dict(zip(names, state, strict=True)), historical
+
+
+def _restore_pickle_state_parts(
+    instance: object,
+    dictionary_state: dict[Any, Any],
+    slot_state: dict[str, Any],
+    *,
+    owner: str,
+) -> None:
+    """Apply name-keyed state with the same dict-then-slots order as pickle."""
+    instance_dictionary = getattr(instance, "__dict__", None)
+    if not isinstance(instance_dictionary, dict):
+        if dictionary_state:
+            raise TypeError(f"Unsupported {owner} pickle state: object has no __dict__.")
+    else:
+        # Update the dictionary itself. ``object.__setattr__`` would treat a
+        # legitimate dictionary key named ``__dict__`` as a request to replace
+        # the complete instance dictionary.
+        instance_dictionary.update(dictionary_state)
+    for name, value in slot_state.items():
+        object.__setattr__(instance, name, value)
+
+
+_ROUTE_FIELDS = (
+    "provider",
+    "model",
+    "failover_count",
+    "first_byte_ms",
+    "scores_run_id",
+    "route",
+    "reason",
+)
+_LEGACY_ROUTE_FIELDS = _ROUTE_FIELDS[:5]
 
 
 @dataclass(frozen=True)
@@ -83,6 +218,18 @@ class RouteInfo:
     route: str = _DEFAULT_ROUTE
     reason: str | None = None
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Keep future frozen-slotted subclasses on name-keyed pickle state."""
+        super().__init_subclass__(**kwargs)
+        if "__getstate__" not in cls.__dict__:
+            cls.__getstate__ = getattr(cls, "__getstate__")  # type: ignore[method-assign]
+        if "__setstate__" not in cls.__dict__:
+            cls.__setstate__ = getattr(cls, "__setstate__")  # type: ignore[method-assign]
+
+    def __getstate__(self) -> object:
+        """Return Python's name-keyed dictionary and slot state."""
+        return object.__getstate__(self)
+
     def __post_init__(self) -> None:
         """Derive appended route metadata for legacy positional callers."""
         if isinstance(self.route, _DefaultRoute):
@@ -103,8 +250,30 @@ class RouteInfo:
         ``__post_init__``. Historical payloads therefore need the appended
         defaults populated explicitly before route derivation runs.
         """
-        if not isinstance(state, dict):
-            raise TypeError(f"Unsupported RouteInfo pickle state: {type(state).__name__}.")
+        if isinstance(state, list) and type(self) is RouteInfo:
+            raise TypeError(
+                "Unsupported RouteInfo positional pickle state on the base class."
+            )
+        if isinstance(state, list):
+            dictionary_state, slot_state, _historical = _dataclass_pickle_state_parts(
+                self,
+                state,
+                owner="RouteInfo",
+                base_type=RouteInfo,
+                current_base_fields=_ROUTE_FIELDS,
+                legacy_base_fields=_LEGACY_ROUTE_FIELDS,
+            )
+        else:
+            dictionary_state, slot_state = _pickle_state_parts(
+                state,
+                owner="RouteInfo",
+            )
+        _restore_pickle_state_parts(
+            self,
+            dictionary_state,
+            slot_state,
+            owner="RouteInfo",
+        )
         defaults: tuple[tuple[str, Any], ...] = (
             ("provider", "unknown"),
             ("model", "unknown"),
@@ -115,17 +284,14 @@ class RouteInfo:
             ("reason", None),
         )
         for name, default in defaults:
-            object.__setattr__(self, name, state.get(name, default))
-        self.__post_init__()
+            value = slot_state.get(name, dictionary_state.get(name, default))
+            object.__setattr__(self, name, value)
 
-        # A subclass without its own __setstate__ delegates its complete
-        # pickle state here. Restore fields that do not belong to RouteInfo as
-        # well as the explicitly migrated base fields above; otherwise a
-        # round-trip silently strips every subclass attribute.
-        base_fields = {name for name, _default in defaults}
-        for name, value in state.items():
-            if name not in base_fields:
-                object.__setattr__(self, name, value)
+        # A subclass without its own hook delegates here. Its dictionary and
+        # slots are complete before the base invariant runs. Call the base
+        # method directly so unpickling does not add subclass post-init side
+        # effects that the released default pickle behavior never invoked.
+        RouteInfo.__post_init__(self)
 
 
 def _int_or_none(value: str | None) -> int | None:
