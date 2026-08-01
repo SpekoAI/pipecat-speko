@@ -2039,6 +2039,40 @@ async def test_run_inference_preserves_legacy_completion_params_override(gateway
     assert llm._settings.system_instruction == "Persistent."  # noqa: SLF001
 
 
+async def test_run_inference_does_not_mask_or_retry_override_type_error(
+    gateway, monkeypatch
+):
+    """A real extension failure propagates rather than triggering a fallback call."""
+
+    class BrokenCompletionParamsService(SpekoLLMService):
+        build_attempts = 0
+
+        def build_completion_params(self, context):
+            _ = context
+            self.build_attempts += 1
+            raise TypeError("extension body failed")
+
+    llm = BrokenCompletionParamsService(
+        api_key="sk-test",
+        base_url=gateway.base_url,
+        settings=SpekoLLMService.Settings(system_instruction="Persistent."),
+    )
+    owned_session = aiohttp.ClientSession()
+    monkeypatch.setattr("pipecat_speko.llm.aiohttp.ClientSession", lambda: owned_session)
+
+    with pytest.raises(TypeError, match="extension body failed"):
+        await llm.run_inference(
+            LLMContext(messages=[{"role": "user", "content": "Answer once."}]),
+            system_instruction="One shot.",
+        )
+
+    assert llm.build_attempts == 1
+    assert owned_session.closed is True
+    assert (
+        llm._completion_system_instruction.get() is llm_module.NOT_GIVEN  # noqa: SLF001
+    )
+
+
 @pytest.mark.parametrize(
     "behaviour",
     [GatewayBehaviour(llm_refusal_chunks=["Request refused."])],

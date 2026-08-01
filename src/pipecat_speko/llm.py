@@ -592,6 +592,28 @@ class SpekoLLMService(LLMService[OpenAILLMAdapter]):
         params["messages"] = normalized_messages
         return params
 
+    def _build_inference_completion_params(
+        self,
+        context: LLMContext,
+        system_instruction: str | None,
+    ) -> dict[str, Any]:
+        """Call the public completion hook with its documented signature.
+
+        Existing subclasses override ``build_completion_params(context)`` to
+        extend the request body. Keep that hook to one positional argument and
+        pass the one-shot instruction through request-local state instead of
+        retrying after ``TypeError``. A genuine exception raised inside an
+        override therefore propagates unchanged and the hook runs exactly
+        once.
+        """
+        instruction_token = self._completion_system_instruction.set(
+            system_instruction
+        )
+        try:
+            return self.build_completion_params(context)
+        finally:
+            self._completion_system_instruction.reset(instruction_token)
+
     async def _stream_events(
         self,
         response: aiohttp.ClientResponse,
@@ -1015,13 +1037,10 @@ class SpekoLLMService(LLMService[OpenAILLMAdapter]):
                 if system_instruction is not None
                 else assert_given(self._settings.system_instruction)
             )
-            instruction_token = self._completion_system_instruction.set(
-                effective_instruction
+            body = self._build_inference_completion_params(
+                context,
+                effective_instruction,
             )
-            try:
-                body = self.build_completion_params(context)
-            finally:
-                self._completion_system_instruction.reset(instruction_token)
             body["stream"] = False
             body.pop("stream_options", None)
             if max_tokens is not None:
