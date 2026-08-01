@@ -1,11 +1,11 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling==1.31.0"]
 build-backend = "hatchling.build"
 
 [project]
 name = "pipecat-speko"
 dynamic = ["version"]
-description = "Speko speech-to-text and text-to-speech services for Pipecat. One interface across every voice provider, with per-language routing, failover, and a first-byte deadline so a silent upstream fails over instead of hanging the pipeline."
+description = "Speko router services for Pipecat. One speech-to-text, LLM and text-to-speech interface across supported voice providers, with bounded silence detection for recoverable failover."
 readme = "README.md"
 license = { text = "BSD-2-Clause" }
 # 3.11 is the floor because pipecat-ai 1.6.0 requires it. This said >=3.10
@@ -27,32 +27,41 @@ classifiers = [
   "Programming Language :: Python :: 3 :: Only",
 ]
 
-# Pinned at 1.6.0 because this package implements the 1.x service contracts:
+# Pinned to the 1.6 line because this package implements those service contracts:
 # `run_tts(text, context_id)`, `LLMContext`-based `_process_context`, the
 # `settings=` dataclasses and `WebsocketSTTService`. None of those exist on
-# the 0.0.x line, so a lower floor would install and then fail at import or
-# on the first turn.
+# the 0.0.x line. The upper bound is intentionally minor-specific while TTS
+# EOF flushing and settings compatibility use Pipecat 1.6 private APIs; a
+# future minor cannot be claimed compatible before its release is tested.
 dependencies = [
-  "pipecat-ai>=1.6.0,<2",
-  "aiohttp>=3.9",
-  "loguru>=0.7",
-  "websockets>=12.0,<17",
+  "pipecat-ai>=1.6.0,<1.7",
+  "aiohttp>=3.11.12,<4",
+  "loguru>=0.7.3,<0.8",
+  "numpy>=1.26.4,<3",
+  "websockets>=16.1,<17",
 ]
 
-# Every URL here is public and resolves. `Source` was absent while this plugin
-# lived in the private router repo; it is required now, because Pipecat's
-# Community integration badge links to the source repository.
+[project.scripts]
+pipecat-speko-foundational = "pipecat_speko.examples.foundational:main"
+
+# Every URL here is public and resolves. This canonical repository owns the
+# package README, issue tracker, and release history.
 [project.urls]
+Website = "https://speko.ai/"
+Documentation = "https://github.com/SpekoAI/pipecat-speko#readme"
 Source = "https://github.com/SpekoAI/pipecat-speko"
-Documentation = "https://speko.dev/docs/pipecat"
-Website = "https://speko.dev"
+Issues = "https://github.com/SpekoAI/pipecat-speko/issues"
 Changelog = "https://github.com/SpekoAI/pipecat-speko/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 # pytest-timeout is the net under the bounded wait in `SpekoSTTService.stop()`.
 # If that wait ever regressed to an unbounded await, the suite would hang
 # instead of failing, and a hung CI job reads as a slow one.
-dev = ["pytest>=8", "pytest-asyncio>=0.24", "pytest-timeout>=2.3"]
+dev = [
+  "pytest>=8,<10",
+  "pytest-asyncio>=0.24,<2",
+  "pytest-timeout>=2.4,<3",
+]
 
 # What `examples/foundational.py` needs on top of the library, and nothing the
 # library itself needs. 0.1.0 shipped that file importing python-dotenv,
@@ -60,14 +69,27 @@ dev = ["pytest>=8", "pytest-asyncio>=0.24", "pytest-timeout>=2.3"]
 # `pip install pipecat-speko` followed by the documented command died on the
 # first import.
 #
-# `runner` is where python-dotenv, fastapi and uvicorn come from. `daily` is
-# deliberately absent: the example imports it lazily, inside the daily
-# transport factory, so the documented `--transport webrtc` run does not pull
-# a package it never calls. Add `pipecat-ai[daily]` if you want that transport.
-examples = ["pipecat-ai[openai,runner,silero,webrtc]>=1.6.0,<2"]
+# `runner` is where fastapi and uvicorn come from. `daily` is deliberately
+# absent: the example imports it lazily, inside the Daily transport factory,
+# so the documented `--transport webrtc` run does not pull a package it never
+# calls. Add `pipecat-ai[daily]` if you want that transport.
+examples = [
+  "pipecat-ai[runner,silero,webrtc]>=1.6.0,<1.7",
+  "python-dotenv>=1.0,<2",
+]
+
+# Keep the exact isolated PEP 517 backend in uv.lock as well as build-system.
+# The package gate verifies that this backend produces byte-identical artifacts
+# in two independent directories under one fixed SOURCE_DATE_EPOCH.
+[dependency-groups]
+build = ["hatchling==1.31.0"]
+package-check = ["twine==6.2.0"]
 
 [tool.hatch.version]
 path = "src/pipecat_speko/version.py"
+
+[tool.hatch.build]
+reproducible = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/pipecat_speko"]
@@ -78,7 +100,7 @@ include = ["/src", "/tests", "/examples", "/README.md", "/CHANGELOG.md", "/LICEN
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
-# Well above the slowest test (a few seconds) and well below "nobody noticed
-# CI was wedged". Every deadline in this package is bounded; this makes a
-# regression of that property fail rather than hang.
-timeout = 60
+# Every deadline in this package is bounded. Keep the suite bounded too, so a
+# regression fails instead of leaving CI wedged.
+timeout = 30
+timeout_method = "thread"

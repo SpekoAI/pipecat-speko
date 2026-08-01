@@ -4,29 +4,25 @@
 # SPDX-License-Identifier: BSD-2-Clause
 #
 
-"""Speko speech-to-text and text-to-speech services for Pipecat.
+"""Speko speech-to-text, LLM, and text-to-speech services for Pipecat.
 
-Two constructors, and the `Pipeline([...])` list does not change. Bring your
-own LLM: Speko routes the speech stages.
+Three imports and three constructors; the `Pipeline([...])` list does not
+change.
 
 Example::
 
-    from pipecat_speko import SpekoSTTService, SpekoTTSService
+    from pipecat_speko import SpekoLLMService, SpekoSTTService, SpekoTTSService
 
     stt = SpekoSTTService(api_key=os.environ["SPEKO_API_KEY"])
+    llm = SpekoLLMService(api_key=os.environ["SPEKO_API_KEY"])
     tts = SpekoTTSService(
         api_key=os.environ["SPEKO_API_KEY"],
         settings=SpekoTTSService.Settings(voice="..."),
     )
 
-`SpekoLLMService` is also importable but is EXPERIMENTAL and UNSUPPORTED in
-this release. It speaks the OpenAI chat-completions wire format, and the Speko
-gateway does not serve that surface - its LLM route is POST /v1/complete.
-Constructing it against the default base URL raises immediately rather than
-failing on the first inference. It works against any OpenAI-compatible
-endpoint you pass via `base_url=`.
-
-Tested with Pipecat 1.6.0.
+With no `policy=`, LLM and TTS use the API key's console-configured routing
+policy. The current streaming STT endpoint is a documented fixed-Deepgram
+exception. Tested with Pipecat 1.6.x.
 """
 
 from .common import RouteInfo

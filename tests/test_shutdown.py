@@ -16,12 +16,18 @@ same breath, so every clean shutdown dropped the last turn.
 
 from __future__ import annotations
 
+import asyncio
 import time
 
 import pytest
-from pipecat.frames.frames import InputAudioRawFrame, TranscriptionFrame
-from pipecat.services.stt_service import WebsocketSTTService
+from pipecat.frames.frames import (
+    CancelFrame,
+    EndFrame,
+    InputAudioRawFrame,
+    TranscriptionFrame,
+)
 from pipecat.tests.utils import SleepFrame, run_test
+from websockets.protocol import State
 
 from pipecat_speko import SpekoSTTService
 
@@ -187,20 +193,259 @@ async def test_the_wait_is_bounded_when_the_gateway_never_answers(gateway):
     assert elapsed < 2.0, f"shutdown took {elapsed:.2f}s; the wait is not bounded"
 
 
-def test_final_transcript_timeout_must_be_positive_or_none():
-    """A zero or negative bound is a typo, not a configuration."""
+@pytest.mark.parametrize(
+    "value",
+    [0, -1, True, float("nan"), float("inf"), float("-inf"), "1"],
+)
+def test_final_transcript_timeout_must_be_finite_positive_number_or_none(value):
+    """Invalid shutdown bounds fail before the service opens a socket."""
     with pytest.raises(ValueError, match="final_transcript_timeout_s"):
-        SpekoSTTService(api_key="sk-test", final_transcript_timeout_s=0)
+        SpekoSTTService(api_key="sk-test", final_transcript_timeout_s=value)
 
 
-def test_cancellation_does_not_inherit_the_wait():
-    """`cancel()` is the base class's, on purpose.
+class HangingEndSendWebSocket:
+    """Open peer whose end send ignores cancellation until released."""
 
-    `stop()` waits because a graceful end still owes the caller one transcript.
-    A cancellation owes nothing, so the base class's immediate disconnect is
-    correct and this package must not override it into waiting. 0.1.0 carried a
-    `cancel()` override that only called `super()` and documented behaviour it
-    never implemented.
-    """
-    assert "cancel" not in SpekoSTTService.__dict__
-    assert SpekoSTTService.cancel is WebsocketSTTService.cancel
+    response = None
+
+    def __init__(self) -> None:
+        self.state = State.OPEN
+        self.send_started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.closed = False
+        self.aborted = False
+        self.transport = self
+
+    async def send(self, payload: str | bytes) -> None:
+        _ = payload
+        self.send_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            await self.release.wait()
+
+    async def close(self) -> None:
+        self.closed = True
+        self.state = State.CLOSED
+
+    def abort(self) -> None:
+        self.aborted = True
+        self.state = State.CLOSED
+
+
+class HangingCloseWebSocket:
+    """Open peer whose close handshake ignores cancellation."""
+
+    response = None
+
+    def __init__(self) -> None:
+        self.state = State.OPEN
+        self.release = asyncio.Event()
+        self.closed = False
+        self.aborted = False
+        self.transport = self
+
+    async def send(self, payload: str | bytes) -> None:
+        _ = payload
+
+    async def close(self) -> None:
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            await self.release.wait()
+        finally:
+            self.closed = True
+            self.state = State.CLOSED
+
+    def abort(self) -> None:
+        self.aborted = True
+        self.state = State.CLOSED
+
+
+class AbortableWebSocket:
+    """Prompt fake socket whose transport records forced local aborts."""
+
+    response = None
+
+    def __init__(self) -> None:
+        self.state = State.OPEN
+        self.sent: list[str | bytes] = []
+        self.closed = False
+        self.aborted = False
+        self.transport = self
+
+    async def send(self, payload: str | bytes) -> None:
+        self.sent.append(payload)
+
+    async def close(self) -> None:
+        self.closed = True
+        self.state = State.CLOSED
+
+    def abort(self) -> None:
+        self.aborted = True
+        self.state = State.CLOSED
+
+
+async def ignore_one_cancellation(
+    started: asyncio.Event,
+    release: asyncio.Event,
+    cancellation_caught: asyncio.Event | None = None,
+) -> None:
+    """Model a dependency task that catches cancellation and keeps waiting."""
+    started.set()
+    try:
+        await asyncio.Future()
+    except asyncio.CancelledError:
+        if cancellation_caught is not None:
+            cancellation_caught.set()
+        await release.wait()
+
+
+async def test_end_send_is_inside_the_graceful_stop_deadline(gateway):
+    """A backpressured peer cannot delay stop before the final-wait clock."""
+    websocket = HangingEndSendWebSocket()
+    stt = build_stt(gateway, final_transcript_timeout_s=0.05)
+    stt._websocket = websocket  # noqa: SLF001
+    stt._configured = True  # noqa: SLF001
+
+    started = time.monotonic()
+    await stt.stop(EndFrame())
+    elapsed = time.monotonic() - started
+
+    assert websocket.send_started.is_set()
+    assert websocket.aborted is True
+    assert websocket.closed is True
+    assert elapsed < 0.3
+    websocket.release.set()
+    await asyncio.sleep(0)
+
+
+async def test_cancellation_does_not_wait_for_an_uncooperative_close(gateway):
+    """Cancellation aborts transport without joining a stuck close coroutine."""
+    websocket = HangingCloseWebSocket()
+    stt = build_stt(gateway)
+    stt._websocket = websocket  # noqa: SLF001
+    stt._configured = True  # noqa: SLF001
+
+    started = time.monotonic()
+    await stt.cancel(CancelFrame())
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 0.1
+    assert websocket.aborted is True
+    assert stt._websocket is None  # noqa: SLF001
+    websocket.release.set()
+    await asyncio.sleep(0)
+
+
+async def test_graceful_stop_does_not_join_uncooperative_keepalive(gateway):
+    """A keepalive send that suppresses cancellation cannot extend the bound."""
+    websocket = AbortableWebSocket()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    keepalive_task = asyncio.create_task(ignore_one_cancellation(started, release))
+    await started.wait()
+
+    stt = build_stt(gateway, final_transcript_timeout_s=0.05)
+    stt._websocket = websocket  # noqa: SLF001
+    stt._configured = True  # noqa: SLF001
+    stt._keepalive_task = keepalive_task  # noqa: SLF001
+
+    started_at = time.monotonic()
+    await stt.stop(EndFrame())
+    elapsed = time.monotonic() - started_at
+
+    assert elapsed < 0.2
+    assert websocket.aborted is True
+    assert stt._keepalive_task is None  # noqa: SLF001
+    release.set()
+    await asyncio.wait_for(keepalive_task, timeout=0.1)
+
+
+async def test_cancel_does_not_join_uncooperative_receive_task(gateway):
+    """A receive iterator that suppresses cancellation cannot delay cancel."""
+    websocket = AbortableWebSocket()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    receive_task = asyncio.create_task(ignore_one_cancellation(started, release))
+    await started.wait()
+
+    stt = build_stt(gateway)
+    stt._websocket = websocket  # noqa: SLF001
+    stt._configured = True  # noqa: SLF001
+    stt._receive_task = receive_task  # noqa: SLF001
+
+    started_at = time.monotonic()
+    await stt.cancel(CancelFrame())
+    elapsed = time.monotonic() - started_at
+
+    assert elapsed < 0.1
+    assert websocket.aborted is True
+    assert stt._receive_task is None  # noqa: SLF001
+    release.set()
+    await asyncio.wait_for(receive_task, timeout=0.1)
+
+
+async def test_reconnect_cleanup_never_aborts_the_replacement_socket(gateway):
+    """Retiring an old keepalive after reconnect cannot kill the new socket."""
+    replacement = AbortableWebSocket()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    old_keepalive = asyncio.create_task(ignore_one_cancellation(started, release))
+    await started.wait()
+
+    stt = build_stt(gateway)
+    stt._websocket = replacement  # noqa: SLF001
+    stt._configured = True  # noqa: SLF001
+    stt._keepalive_task = old_keepalive  # noqa: SLF001
+
+    await stt._cancel_keepalive_task()  # noqa: SLF001
+
+    assert replacement.aborted is False
+    assert replacement.state is State.OPEN
+    release.set()
+    await asyncio.wait_for(old_keepalive, timeout=0.1)
+
+
+async def test_framework_preemption_turns_graceful_stop_into_immediate_abort(gateway):
+    """Cancelling an in-flight EndFrame cannot retain its graceful deadline."""
+    websocket = AbortableWebSocket()
+    keepalive_started = asyncio.Event()
+    keepalive_cancelled = asyncio.Event()
+    keepalive_release = asyncio.Event()
+    receive_started = asyncio.Event()
+    receive_release = asyncio.Event()
+    keepalive_task = asyncio.create_task(
+        ignore_one_cancellation(
+            keepalive_started,
+            keepalive_release,
+            keepalive_cancelled,
+        )
+    )
+    receive_task = asyncio.create_task(
+        ignore_one_cancellation(receive_started, receive_release)
+    )
+    await keepalive_started.wait()
+    await receive_started.wait()
+
+    stt = build_stt(gateway, final_transcript_timeout_s=2.0)
+    stt._websocket = websocket  # noqa: SLF001
+    stt._configured = True  # noqa: SLF001
+    stt._keepalive_task = keepalive_task  # noqa: SLF001
+    stt._receive_task = receive_task  # noqa: SLF001
+
+    stop_task = asyncio.create_task(stt.stop(EndFrame()))
+    await keepalive_cancelled.wait()
+    started_at = time.monotonic()
+    stop_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stop_task
+    elapsed = time.monotonic() - started_at
+
+    assert elapsed < 0.1
+    assert websocket.aborted is True
+    assert stt._websocket is None  # noqa: SLF001
+    keepalive_release.set()
+    receive_release.set()
+    await asyncio.wait_for(keepalive_task, timeout=0.1)
+    await asyncio.wait_for(receive_task, timeout=0.1)
