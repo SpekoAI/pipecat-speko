@@ -21,7 +21,13 @@ import time
 
 import pytest
 from aiohttp import web
-from pipecat.frames.frames import ErrorFrame, TTSAudioRawFrame, TTSSpeakFrame
+from pipecat.frames.frames import (
+    ErrorFrame,
+    TTSAudioRawFrame,
+    TTSSpeakFrame,
+    TTSStartedFrame,
+    TTSStoppedFrame,
+)
 from pipecat.tests.utils import SleepFrame, run_test
 
 from pipecat_speko import SpekoTTSService
@@ -236,6 +242,8 @@ async def test_stall_after_first_playable_frame_is_bounded(gateway):
         gateway,
         sample_rate=24000,
         inter_chunk_timeout_s=0.05,
+        # The context keepalive must not replace Speko's tighter stall bound.
+        stop_frame_timeout_s=0.02,
     )
     started = time.monotonic()
 
@@ -254,6 +262,14 @@ async def test_stall_after_first_playable_frame_is_bounded(gateway):
     assert "after buffered playback plus 0.05s of grace" in errors[0].error
     assert errors[0].fatal is False
     assert errors[0].processor is tts
+    lifecycle = [
+        frame
+        for frame in received_down
+        if isinstance(frame, (TTSStartedFrame, TTSAudioRawFrame, TTSStoppedFrame))
+    ]
+    assert isinstance(lifecycle[0], TTSStartedFrame)
+    assert isinstance(lifecycle[-1], TTSStoppedFrame)
+    assert sum(isinstance(frame, TTSStoppedFrame) for frame in lifecycle) == 1
     assert elapsed < 0.7
 
 
@@ -283,6 +299,73 @@ async def test_queued_audio_duration_extends_the_inter_chunk_budget(gateway):
 
     audio = [frame for frame in received_down if isinstance(frame, TTSAudioRawFrame)]
     assert sum(len(frame.audio) for frame in audio) == 480000
+    assert not [frame for frame in received_up if isinstance(frame, ErrorFrame)]
+
+
+async def test_playback_credit_keeps_late_audio_inside_the_tts_bracket():
+    """Five seconds of queued audio permits a 3.5s gap without an early stop."""
+
+    async def synthesize(request: web.Request) -> web.StreamResponse:
+        await request.json()
+        response = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "audio/pcm;rate=24000",
+                "X-Route": "mockesia/mock-2",
+            },
+        )
+        await response.prepare(request)
+        # PCM16 mono at 24 kHz: 240,000 bytes is exactly five seconds.
+        await response.write(b"\x11\x22" * 120000)
+        # This exceeds Pipecat 1.6's default 3.0s stop-frame timeout, but is
+        # healthy because the previously queued five seconds are still playing.
+        await asyncio.sleep(3.5)
+        await response.write(b"\x33\x44" * 160)
+        await response.write_eof()
+        return response
+
+    app = web.Application()
+    app.router.add_post("/v1/synthesize", synthesize)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # noqa: SLF001
+
+    try:
+        tts = SpekoTTSService(
+            api_key="sk-test",
+            base_url=f"http://127.0.0.1:{port}/v1",
+            sample_rate=24000,
+            first_byte_timeout_s=0.4,
+            inter_chunk_timeout_s=0.05,
+        )
+        received_down, received_up = await run_test(
+            tts,
+            frames_to_send=[
+                TTSSpeakFrame("Keep the late chunk in this utterance."),
+                SleepFrame(0.2),
+            ],
+            expected_down_frames=None,
+        )
+    finally:
+        await runner.cleanup()
+
+    lifecycle = [
+        frame
+        for frame in received_down
+        if isinstance(
+            frame,
+            (TTSStartedFrame, TTSAudioRawFrame, TTSStoppedFrame),
+        )
+    ]
+    audio = [frame for frame in lifecycle if isinstance(frame, TTSAudioRawFrame)]
+    assert sum(len(frame.audio) for frame in audio) == 240320
+    assert len([frame for frame in lifecycle if isinstance(frame, TTSStartedFrame)]) == 1
+    assert len([frame for frame in lifecycle if isinstance(frame, TTSStoppedFrame)]) == 1
+    assert isinstance(lifecycle[0], TTSStartedFrame)
+    assert isinstance(lifecycle[-1], TTSStoppedFrame)
+    assert all(isinstance(frame, TTSAudioRawFrame) for frame in lifecycle[1:-1])
     assert not [frame for frame in received_up if isinstance(frame, ErrorFrame)]
 
 

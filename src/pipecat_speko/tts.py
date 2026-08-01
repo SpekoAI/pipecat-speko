@@ -430,6 +430,31 @@ class SpekoTTSService(TTSService):
             # than drained and returned to the pool.
             response.close()
 
+    async def _keep_audio_context_alive(self, context_id: str) -> None:
+        """Prevent Pipecat's idle watchdog from splitting live synthesis.
+
+        Pipecat's audio-context watchdog measures time between queued frames,
+        while this service's inter-chunk deadline also credits audio already
+        queued for playback. A healthy provider can therefore pause longer
+        than Pipecat's default three seconds without creating audible silence.
+        Refresh the context while ``run_tts`` still owns the request; the
+        request's first-output and inter-chunk clocks remain the bounds on the
+        upstream, and the task is cancelled when that request exits.
+        """
+        timeout = self._stop_frame_timeout_s
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            return
+
+        interval = timeout / 2
+        while self.audio_context_available(context_id):
+            self._refresh_audio_context(context_id)
+            await asyncio.sleep(interval)
+
     def _build_payload(self, text: str) -> dict[str, Any]:
         payload: dict[str, Any] = {"text": text}
 
@@ -798,6 +823,14 @@ class SpekoTTSService(TTSService):
         # is applied to every failure path in one place.
         error: str | None = None
         self._interrupted = False
+        # Pipecat's context watchdog has a fixed idle window (3s by default),
+        # but Speko deliberately permits a longer network gap while already
+        # queued PCM is still playing. Keep the existing start/stop context
+        # alive for exactly the lifetime of this synthesis so a late healthy
+        # chunk cannot escape its TTSStartedFrame/TTSStoppedFrame bracket.
+        context_keepalive_task = asyncio.create_task(
+            self._keep_audio_context_alive(context_id)
+        )
 
         try:
             # The deadline starts before connect and stays active through
@@ -903,6 +936,7 @@ class SpekoTTSService(TTSService):
         except aiohttp.ClientError as exc:
             error = f"Speko synthesize transport error: {exc}"
         finally:
+            await _cancel_receive_task(context_keepalive_task)
             if self._active_response is response:
                 self._active_response = None
             if response is not None and not response.closed:
