@@ -71,6 +71,9 @@ All notable changes to `pipecat-speko` are recorded here.
 - Keep the documented one-argument `build_completion_params(context)` override
   hook compatible during non-streaming inference, without retrying or masking a
   `TypeError` raised inside an application override.
+- Report LLM TTFB only for the first usable text, refusal, or structurally valid
+  tool output. Empty, metadata-only, and terminal-error attempts no longer
+  publish synthetic latency samples.
 - Stream LLM text and refusal deltas immediately while buffering only tool calls
   until a clean stream terminus. Retain mixed fields from the same event; late
   top-level or choice errors preserve already-emitted text but prevent all tool

@@ -1353,7 +1353,21 @@ class SpekoLLMService(LLMService[OpenAILLMAdapter]):
         adapter = self.get_llm_adapter()
         logger.debug(f"{self}: generating chat from {adapter.get_messages_for_logging(context)}")
 
-        await self.start_ttfb_metrics()
+        # Pipecat's metrics collector has no discard operation: once started,
+        # stopping it always publishes a TTFB sample. Keep the request's wall
+        # timestamp locally and activate the collector only when the stream has
+        # produced usable model output. This preserves request-to-output timing
+        # without turning empty or terminal-error attempts into latency data.
+        ttfb_started_at = time.time()
+        ttfb_reported = False
+
+        async def report_ttfb_once(output_received_at: float) -> None:
+            nonlocal ttfb_reported
+            if ttfb_reported:
+                return
+            ttfb_reported = True
+            await self.start_ttfb_metrics(start_time=ttfb_started_at)
+            await self.stop_ttfb_metrics(end_time=output_received_at)
 
         body = self.build_completion_params(context)
         prepared_request = self._prepare_completion_request(self._session, body)
@@ -1379,7 +1393,6 @@ class SpekoLLMService(LLMService[OpenAILLMAdapter]):
         )
         headers_received_at = time.monotonic()
 
-        got_output = False
         async with response:
             # Record the latest response even when it is terminal. Missing
             # headers become unknown/unknown instead of leaving a prior
@@ -1407,9 +1420,10 @@ class SpekoLLMService(LLMService[OpenAILLMAdapter]):
             async for event in self._stream_events(
                 response, stream_deadline, stream_completion_deadline
             ):
-                if not got_output and self._event_has_output(event):
-                    got_output = True
-                    await self.stop_ttfb_metrics()
+                # Capture arrival before any local validation, frame delivery,
+                # metrics callback, or tool buffering. If this event proves to
+                # contain usable output, TTFB excludes all of that local work.
+                output_received_at = time.time()
 
                 choices = event.get("choices")
                 if choices is None:
@@ -1455,6 +1469,8 @@ class SpekoLLMService(LLMService[OpenAILLMAdapter]):
                                 f"Speko chat stream returned invalid delta.{field_name}"
                             )
                         if isinstance(text, str) and text:
+                            if text.strip():
+                                await report_ttfb_once(output_received_at)
                             await self._push_llm_text(text)
 
                     if "tool_calls" in delta and delta["tool_calls"] is not None:
@@ -1466,6 +1482,11 @@ class SpekoLLMService(LLMService[OpenAILLMAdapter]):
                                 tool_fragment_count,
                             )
                         )
+                        # Tool fragments are output only after the bounded
+                        # structural validator accepts them. Text/refusal from
+                        # a mixed event may already have reported the sample.
+                        if self._event_has_output(event):
+                            await report_ttfb_once(output_received_at)
 
                 usage = event.get("usage")
                 if isinstance(usage, Mapping):
@@ -1513,7 +1534,6 @@ class SpekoLLMService(LLMService[OpenAILLMAdapter]):
             except Exception as exc:  # noqa: BLE001 - service errors become ErrorFrames
                 await self.push_error(error_msg=f"Error during completion: {exc}", exception=exc)
             finally:
-                await self.stop_ttfb_metrics()
                 await self.stop_processing_metrics()
                 await self.push_frame(LLMFullResponseEndFrame())
         else:

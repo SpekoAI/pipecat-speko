@@ -24,7 +24,10 @@ from pipecat.frames.frames import (
     LLMFullResponseStartFrame,
     LLMServiceMetadataFrame,
     LLMTextFrame,
+    MetricsFrame,
 )
+from pipecat.metrics.metrics import TTFBMetricsData
+from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.tests.utils import SleepFrame, run_test
 
@@ -50,6 +53,17 @@ def context_frame() -> LLMContextFrame:
     """One user turn."""
     context = LLMContext(messages=[{"role": "user", "content": "Say hello."}])
     return LLMContextFrame(context)
+
+
+def ttfb_measurements(frames) -> list[TTFBMetricsData]:
+    """Return actual TTFB samples from a test pipeline's downstream frames."""
+    return [
+        datum
+        for frame in frames
+        if isinstance(frame, MetricsFrame)
+        for datum in frame.data
+        if isinstance(datum, TTFBMetricsData)
+    ]
 
 
 def fragmented_tool_argument_events(
@@ -321,6 +335,95 @@ async def test_records_completion_route_headers(gateway):
     assert llm.route.reason == "balanced:score=0.731;lang=en(measured);model-pin=none"
     assert llm.route.failover_count == 0
     assert llm.route.first_byte_ms == 17
+
+
+@pytest.mark.parametrize(
+    ("behaviour", "tool_name"),
+    [
+        (GatewayBehaviour(llm_chunks=["Hello"], llm_first_token_delay_s=0.02), None),
+        (
+            GatewayBehaviour(
+                llm_refusal_chunks=["Request refused."],
+                llm_first_token_delay_s=0.02,
+            ),
+            None,
+        ),
+        (
+            GatewayBehaviour(
+                llm_tool_call={
+                    "id": "call_metrics",
+                    "name": "metric_tool",
+                    "arguments": "{}",
+                },
+                llm_first_token_delay_s=0.02,
+            ),
+            "metric_tool",
+        ),
+    ],
+)
+async def test_ttfb_reports_once_for_first_usable_model_output(
+    gateway, behaviour, tool_name
+):
+    """Text, refusal, and valid tool output each produce one TTFB sample."""
+    _ = behaviour
+    llm = build_llm(gateway)
+    if tool_name is not None:
+
+        async def handler(params):
+            await params.result_callback({"ok": True})
+
+        llm.register_function(tool_name, handler)
+
+    received_down, received_up = await run_test(
+        llm,
+        frames_to_send=[context_frame(), SleepFrame(0.1)],
+        expected_down_frames=None,
+        pipeline_params=PipelineParams(
+            enable_metrics=True,
+            send_initial_empty_metrics=False,
+        ),
+    )
+
+    measurements = ttfb_measurements(received_down)
+    assert len(measurements) == 1
+    assert measurements[0].value > 0
+    assert not any(isinstance(frame, ErrorFrame) for frame in received_up)
+
+
+@pytest.mark.parametrize(
+    "behaviour",
+    [
+        GatewayBehaviour(llm_empty_body=True),
+        GatewayBehaviour(llm_metadata_only=True),
+        GatewayBehaviour(llm_status=502),
+        GatewayBehaviour(
+            llm_sse_events=[
+                {
+                    "choices": [
+                        {
+                            "delta": {"content": "must not count"},
+                            "finish_reason": "error",
+                        }
+                    ]
+                }
+            ]
+        ),
+    ],
+)
+async def test_ttfb_is_not_reported_without_usable_model_output(gateway):
+    """Empty, metadata-only, HTTP-error, and terminal-error attempts do not count."""
+    received_down, received_up = await run_test(
+        build_llm(gateway),
+        frames_to_send=[context_frame(), SleepFrame(0.2)],
+        expected_down_frames=None,
+        pipeline_params=PipelineParams(
+            enable_metrics=True,
+            send_initial_empty_metrics=False,
+        ),
+    )
+
+    assert ttfb_measurements(received_down) == []
+    assert any(isinstance(frame, ErrorFrame) for frame in received_up)
 
 
 @pytest.mark.parametrize(
